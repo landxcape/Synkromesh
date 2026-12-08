@@ -17,6 +17,72 @@ object PayloadCipher {
     private const val GCM_TAG_LENGTH_BITS = 128
     private const val AES_KEY_SIZE_BYTES = 16 // 128-bit AES for sub-millisecond mobile latency
 
+    fun derivePackKeyV2(packToken: String): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val hash = digest.digest("Synkromesh-v2-pack:$packToken".toByteArray(Charsets.UTF_8))
+        return hash.copyOf(AES_KEY_SIZE_BYTES)
+    }
+
+    fun deriveOpenChannelKeyV2(channel: Int): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val hash = digest.digest("Synkromesh-v2-open:ch$channel".toByteArray(Charsets.UTF_8))
+        return hash.copyOf(AES_KEY_SIZE_BYTES)
+    }
+
+    fun buildNonceV2(sessionId: Int, type: Byte, seq: Long): ByteArray {
+        return ByteArray(12).apply {
+            this[0] = (sessionId ushr 24).toByte()
+            this[1] = (sessionId ushr 16).toByte()
+            this[2] = (sessionId ushr 8).toByte()
+            this[3] = sessionId.toByte()
+            this[4] = type
+            this[5] = (seq ushr 48).toByte()
+            this[6] = (seq ushr 40).toByte()
+            this[7] = (seq ushr 32).toByte()
+            this[8] = (seq ushr 24).toByte()
+            this[9] = (seq ushr 16).toByte()
+            this[10] = (seq ushr 8).toByte()
+            this[11] = seq.toByte()
+        }
+    }
+
+    fun encryptV2(
+        key: ByteArray,
+        nonce: ByteArray,
+        aad: ByteArray,
+        plaintext: ByteArray
+    ): ByteArray {
+        val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
+        val keySpec = SecretKeySpec(key, "AES")
+        val gcmSpec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, nonce)
+        cipher.init(Cipher.ENCRYPT_MODE, keySpec, gcmSpec)
+        if (aad.isNotEmpty()) {
+            cipher.updateAAD(aad)
+        }
+        return cipher.doFinal(plaintext)
+    }
+
+    fun decryptV2(
+        key: ByteArray,
+        nonce: ByteArray,
+        aad: ByteArray,
+        ciphertext: ByteArray
+    ): ByteArray? {
+        if (ciphertext.size < 16) return null
+        return try {
+            val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
+            val keySpec = SecretKeySpec(key, "AES")
+            val gcmSpec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, nonce)
+            cipher.init(Cipher.DECRYPT_MODE, keySpec, gcmSpec)
+            if (aad.isNotEmpty()) {
+                cipher.updateAAD(aad)
+            }
+            cipher.doFinal(ciphertext)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
      * Derives a deterministic 128-bit AES key from [packToken] using SHA-256 HKDF.
      */

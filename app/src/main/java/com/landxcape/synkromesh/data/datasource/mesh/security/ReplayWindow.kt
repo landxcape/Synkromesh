@@ -6,12 +6,18 @@ package com.landxcape.synkromesh.data.datasource.mesh.security
  * behind the highest received sequence number.
  */
 class ReplayWindow(private val windowSize: Int = 64) {
+    init {
+        require(windowSize in 1..64) { "windowSize must be in 1..64" }
+    }
+
+    private var firstSeq: Long = -1L
     private var maxSeq: Long = -1L
     private var windowBitmap: ULong = 0uL
 
     @Synchronized
     fun isPacketAcceptable(seq: Long): Boolean {
         if (maxSeq == -1L) {
+            firstSeq = seq
             maxSeq = seq
             windowBitmap = 1uL
             return true
@@ -39,6 +45,9 @@ class ReplayWindow(private val windowSize: Int = 64) {
                 } else {
                     // Out-of-order packet within window; accept and mark received
                     windowBitmap = windowBitmap or mask
+                    if (seq < firstSeq) {
+                        firstSeq = seq
+                    }
                     true
                 }
             }
@@ -52,6 +61,7 @@ class ReplayWindow(private val windowSize: Int = 64) {
 
     @Synchronized
     fun reset() {
+        firstSeq = -1L
         maxSeq = -1L
         windowBitmap = 0uL
     }
@@ -64,9 +74,9 @@ class ReplayWindow(private val windowSize: Int = 64) {
     fun getPacketLossPercentage(): Float {
         if (maxSeq == -1L || windowBitmap == 0uL) return 0f
         val receivedCount = java.lang.Long.bitCount(windowBitmap.toLong())
-        val effectiveWindow = minOf(windowSize, (maxSeq + 1).toInt())
+        val effectiveWindow = (maxSeq - firstSeq + 1L).coerceIn(1L, windowSize.toLong()).toInt()
         if (effectiveWindow <= 1) return 0f
-        val missingCount = effectiveWindow - receivedCount
-        return if (missingCount > 0) (missingCount.toFloat() / effectiveWindow.toFloat()) * 100f else 0f
+        val missingCount = (effectiveWindow - receivedCount).coerceAtLeast(0)
+        return (missingCount.toFloat() / effectiveWindow.toFloat()) * 100f
     }
 }

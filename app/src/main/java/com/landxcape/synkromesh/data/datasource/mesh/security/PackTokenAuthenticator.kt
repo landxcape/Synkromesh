@@ -1,5 +1,6 @@
 package com.landxcape.synkromesh.data.datasource.mesh.security
 
+import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -21,7 +22,6 @@ object PackTokenAuthenticator {
                 init(keySpec)
             }
             val hash = mac.doFinal(data.toByteArray(Charsets.UTF_8))
-            // Take first 8 bytes (64 bits) and format as lowercase hex
             hash.take(8).joinToString("") { "%02x".format(it) }
         } catch (_: Exception) {
             ""
@@ -33,14 +33,16 @@ object PackTokenAuthenticator {
      */
     fun isSignatureValid(expectedToken: String?, candidateSignature: String?, data: String): Boolean {
         if (expectedToken.isNullOrBlank()) {
-            // Open mesh mode: no token required
-            return true
+            return candidateSignature.isNullOrBlank()
         }
         if (candidateSignature.isNullOrBlank()) {
-            // Private pack requires a signature; candidate has none
             return false
         }
         val expected = computeTokenSignature(expectedToken, data)
-        return expected.isNotBlank() && expected.equals(candidateSignature, ignoreCase = true)
+        if (expected.isBlank()) return false
+        return MessageDigest.isEqual(
+            expected.lowercase().toByteArray(Charsets.UTF_8),
+            candidateSignature.lowercase().toByteArray(Charsets.UTF_8)
+        )
     }
 }
