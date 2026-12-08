@@ -1,5 +1,6 @@
 package com.landxcape.synkromesh.data.datasource.audio
 
+import com.landxcape.synkromesh.domain.session.FeedbackTonePlayer
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.PI
@@ -13,7 +14,7 @@ enum class FeedbackTone {
 @Singleton
 class AudioToneFeedbackGenerator @Inject constructor(
     private val playbackDriver: AudioPlaybackDriver
-) {
+) : FeedbackTonePlayer {
 
     companion object {
         private const val SAMPLE_RATE = OpusCodecEngine.SAMPLE_RATE // 48000 Hz
@@ -24,7 +25,7 @@ class AudioToneFeedbackGenerator @Inject constructor(
     private val micOpenTone: ShortArray = generateChirp(startFreq = 440f, endFreq = 880f)
     private val micMutedTone: ShortArray = generateChirp(startFreq = 880f, endFreq = 440f)
 
-    fun playFeedbackTone(tone: FeedbackTone) {
+    override fun playFeedbackTone(tone: FeedbackTone) {
         val samples = when (tone) {
             FeedbackTone.MIC_OPEN -> micOpenTone
             FeedbackTone.MIC_MUTED -> micMutedTone

@@ -1,10 +1,11 @@
 package com.landxcape.synkromesh.data.datasource.audio
 
-import com.landxcape.synkromesh.data.datasource.local.PreferencesDataSource
+import com.landxcape.synkromesh.domain.repository.AppPreferences
 import com.landxcape.synkromesh.data.datasource.mesh.LocationTelemetryDataSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,7 +23,7 @@ import javax.inject.Singleton
 @Singleton
 class SpeedAdaptiveGainController @Inject constructor(
     private val locationDataSource: LocationTelemetryDataSource,
-    private val preferencesDataSource: PreferencesDataSource
+    private val preferencesDataSource: AppPreferences
 ) {
     companion object {
         private const val ALPHA = 0.15f // EMA smoothing factor to suppress GPS jitter
@@ -52,7 +53,7 @@ class SpeedAdaptiveGainController @Inject constructor(
         fun calculateNepaliGain(speedKmh: Float): Float = calculateSpeedGain(speedKmh)
     }
 
-    private val controllerScope = CoroutineScope(Dispatchers.Default)
+    private val controllerScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private var trackingJob: Job? = null
 
     private var smoothedSpeedKmh = 0f
@@ -65,7 +66,7 @@ class SpeedAdaptiveGainController @Inject constructor(
         private set
 
     fun start() {
-        if (trackingJob != null) return
+        if (trackingJob?.isActive == true) return
         trackingJob = controllerScope.launch {
             combine(
                 locationDataSource.currentLocation,
@@ -80,13 +81,8 @@ class SpeedAdaptiveGainController @Inject constructor(
                     return@collect
                 }
 
-                val rawSpeed = loc?.speedKmh ?: 0f
-                // Apply Exponential Moving Average (EMA)
-                smoothedSpeedKmh = if (smoothedSpeedKmh == 0f) {
-                    rawSpeed
-                } else {
-                    (ALPHA * rawSpeed) + ((1f - ALPHA) * smoothedSpeedKmh)
-                }
+                val rawSpeed = (loc?.speedKmh ?: 0f).coerceAtLeast(0f)
+                smoothedSpeedKmh = (ALPHA * rawSpeed) + ((1f - ALPHA) * smoothedSpeedKmh)
 
                 val calculatedGain = calculateSpeedGain(smoothedSpeedKmh)
                 currentGain = calculatedGain

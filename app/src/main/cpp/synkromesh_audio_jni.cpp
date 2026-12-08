@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <opus.h>
+#include <cstdint>
 #include <cstdlib>
 
 #define LOG_TAG "SynkromeshAudioJNI"
@@ -31,7 +32,7 @@ Java_com_landxcape_synkromesh_data_datasource_audio_nativebridge_NativeOpus_nati
     opus_encoder_ctl(enc, OPUS_SET_VBR(1));               // Adaptive bit allocation for clear consonants
     opus_encoder_ctl(enc, OPUS_SET_VBR_CONSTRAINT(1));    // Constrained VBR for predictable packet sizes
 
-    return reinterpret_cast<jlong>(enc);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(enc));
 }
 
 JNIEXPORT jint JNICALL
@@ -45,8 +46,14 @@ Java_com_landxcape_synkromesh_data_datasource_audio_nativebridge_NativeOpus_nati
         jbyteArray opus_out,
         jint opus_offset,
         jint max_bytes) {
-    auto *enc = reinterpret_cast<OpusEncoder *>(encoder_ptr);
-    if (enc == nullptr) return -1;
+    auto *enc = reinterpret_cast<OpusEncoder *>(static_cast<uintptr_t>(encoder_ptr));
+    if (enc == nullptr || pcm_in == nullptr || opus_out == nullptr) return -1;
+    if (pcm_offset < 0 || frame_size <= 0 || opus_offset < 0 || max_bytes <= 0) return -1;
+
+    jsize pcm_len = env->GetArrayLength(pcm_in);
+    jsize opus_len = env->GetArrayLength(opus_out);
+    if (pcm_offset > pcm_len || frame_size > pcm_len - pcm_offset) return -1;
+    if (opus_offset > opus_len || max_bytes > opus_len - opus_offset) return -1;
 
     jshort *pcm_elements = env->GetShortArrayElements(pcm_in, nullptr);
     jbyte *opus_elements = env->GetByteArrayElements(opus_out, nullptr);
@@ -63,7 +70,7 @@ Java_com_landxcape_synkromesh_data_datasource_audio_nativebridge_NativeOpus_nati
     int encoded_bytes = opus_encode(enc, pcm_ptr, frame_size, out_ptr, max_bytes);
 
     env->ReleaseShortArrayElements(pcm_in, pcm_elements, JNI_ABORT);
-    env->ReleaseByteArrayElements(opus_out, opus_elements, 0); // Copy back output
+    env->ReleaseByteArrayElements(opus_out, opus_elements, encoded_bytes > 0 ? 0 : JNI_ABORT);
 
     return encoded_bytes;
 }
@@ -74,7 +81,7 @@ Java_com_landxcape_synkromesh_data_datasource_audio_nativebridge_NativeOpus_nati
         jobject /* this */,
         jlong encoder_ptr,
         jint bitrate) {
-    auto *enc = reinterpret_cast<OpusEncoder *>(encoder_ptr);
+    auto *enc = reinterpret_cast<OpusEncoder *>(static_cast<uintptr_t>(encoder_ptr));
     if (enc == nullptr) return -1;
     return opus_encoder_ctl(enc, OPUS_SET_BITRATE(bitrate));
 }
@@ -84,7 +91,7 @@ Java_com_landxcape_synkromesh_data_datasource_audio_nativebridge_NativeOpus_nati
         JNIEnv *env,
         jobject /* this */,
         jlong encoder_ptr) {
-    auto *enc = reinterpret_cast<OpusEncoder *>(encoder_ptr);
+    auto *enc = reinterpret_cast<OpusEncoder *>(static_cast<uintptr_t>(encoder_ptr));
     if (enc != nullptr) {
         opus_encoder_destroy(enc);
     }
@@ -102,7 +109,7 @@ Java_com_landxcape_synkromesh_data_datasource_audio_nativebridge_NativeOpus_nati
         LOGE("Failed to create Opus decoder: %d", error);
         return 0;
     }
-    return reinterpret_cast<jlong>(dec);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(dec));
 }
 
 JNIEXPORT jint JNICALL
@@ -117,8 +124,18 @@ Java_com_landxcape_synkromesh_data_datasource_audio_nativebridge_NativeOpus_nati
         jint pcm_offset,
         jint frame_size,
         jint decode_fec) {
-    auto *dec = reinterpret_cast<OpusDecoder *>(decoder_ptr);
-    if (dec == nullptr) return -1;
+    auto *dec = reinterpret_cast<OpusDecoder *>(static_cast<uintptr_t>(decoder_ptr));
+    if (dec == nullptr || pcm_out == nullptr) return -1;
+    if (pcm_offset < 0 || frame_size <= 0) return -1;
+
+    jsize pcm_cap = env->GetArrayLength(pcm_out);
+    if (pcm_offset > pcm_cap || frame_size > pcm_cap - pcm_offset) return -1;
+
+    if (opus_in != nullptr && opus_len > 0) {
+        if (opus_offset < 0) return -1;
+        jsize opus_cap = env->GetArrayLength(opus_in);
+        if (opus_offset > opus_cap || opus_len > opus_cap - opus_offset) return -1;
+    }
 
     jshort *pcm_elements = env->GetShortArrayElements(pcm_out, nullptr);
     if (pcm_elements == nullptr) return -2;
@@ -127,8 +144,7 @@ Java_com_landxcape_synkromesh_data_datasource_audio_nativebridge_NativeOpus_nati
     int decoded_samples = 0;
 
     if (opus_in == nullptr || opus_len <= 0) {
-        // Packet Loss Concealment (PLC) mode: interpolate lost frame
-        decoded_samples = opus_decode(dec, nullptr, 0, pcm_ptr, frame_size, decode_fec);
+        decoded_samples = opus_decode(dec, nullptr, 0, pcm_ptr, frame_size, 0);
     } else {
         jbyte *opus_elements = env->GetByteArrayElements(opus_in, nullptr);
         if (opus_elements == nullptr) {
@@ -140,7 +156,7 @@ Java_com_landxcape_synkromesh_data_datasource_audio_nativebridge_NativeOpus_nati
         env->ReleaseByteArrayElements(opus_in, opus_elements, JNI_ABORT);
     }
 
-    env->ReleaseShortArrayElements(pcm_out, pcm_elements, 0); // Copy back PCM samples
+    env->ReleaseShortArrayElements(pcm_out, pcm_elements, decoded_samples > 0 ? 0 : JNI_ABORT);
     return decoded_samples;
 }
 
@@ -149,7 +165,7 @@ Java_com_landxcape_synkromesh_data_datasource_audio_nativebridge_NativeOpus_nati
         JNIEnv *env,
         jobject /* this */,
         jlong decoder_ptr) {
-    auto *dec = reinterpret_cast<OpusDecoder *>(decoder_ptr);
+    auto *dec = reinterpret_cast<OpusDecoder *>(static_cast<uintptr_t>(decoder_ptr));
     if (dec != nullptr) {
         opus_decoder_destroy(dec);
     }

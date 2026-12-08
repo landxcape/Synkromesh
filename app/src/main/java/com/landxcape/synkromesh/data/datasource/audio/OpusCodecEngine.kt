@@ -53,7 +53,7 @@ class OpusCodecEngine @Inject constructor() {
      * Returns the encoded byte array, or null if encoding failed.
      */
     fun encode(pcmSamples: ShortArray): ByteArray? = synchronized(encodeLock) {
-        if (encoderPtr == 0L) return null
+        if (encoderPtr == 0L || pcmSamples.size < FRAME_SIZE_SAMPLES) return null
         val outBuffer = ByteArray(MAX_OPUS_PAYLOAD_BYTES)
         val encodedBytes = NativeOpus.nativeEncode(
             encoderPtr = encoderPtr,
@@ -75,11 +75,16 @@ class OpusCodecEngine @Inject constructor() {
      * Decompresses an Opus packet using an isolated decoder instance per [senderId].
      * If opusPacket is null or empty, activates Packet Loss Concealment (PLC).
      */
-    fun decode(senderId: String, opusPacket: ByteArray?, useFec: Boolean = true): ShortArray? = synchronized(decodeLock) {
-        val ptr = peerDecoders.computeIfAbsent(senderId) {
-            NativeOpus.nativeCreateDecoder(SAMPLE_RATE, CHANNELS)
+    fun decode(senderId: String, opusPacket: ByteArray?, useFec: Boolean = false): ShortArray? = synchronized(decodeLock) {
+        val existing = peerDecoders[senderId]
+        val ptr = if (existing != null && existing != 0L) {
+            existing
+        } else {
+            val created = NativeOpus.nativeCreateDecoder(SAMPLE_RATE, CHANNELS)
+            if (created == 0L) return null
+            peerDecoders[senderId] = created
+            created
         }
-        if (ptr == 0L) return null
         val outPcm = ShortArray(FRAME_SIZE_SAMPLES)
         val decodedSamples = NativeOpus.nativeDecode(
             decoderPtr = ptr,
@@ -89,13 +94,26 @@ class OpusCodecEngine @Inject constructor() {
             pcmOut = outPcm,
             pcmOffset = 0,
             frameSize = FRAME_SIZE_SAMPLES,
-            decodeFec = if (useFec) 1 else 0
+            decodeFec = if (useFec && opusPacket != null && opusPacket.isNotEmpty()) 1 else 0
         )
-        return if (decodedSamples > 0) outPcm else null
+        return when {
+            decodedSamples == FRAME_SIZE_SAMPLES -> outPcm
+            decodedSamples > 0 -> outPcm.copyOf(decodedSamples)
+            else -> null
+        }
     }
 
-    fun decode(opusPacket: ByteArray?, useFec: Boolean = true): ShortArray? {
+    fun decode(opusPacket: ByteArray?, useFec: Boolean = false): ShortArray? {
         return decode(LOCAL_DECODER_ID, opusPacket, useFec)
+    }
+
+    fun removeDecoder(senderId: String) {
+        synchronized(decodeLock) {
+            val ptr = peerDecoders.remove(senderId) ?: return
+            if (ptr != 0L) {
+                NativeOpus.nativeDestroyDecoder(ptr)
+            }
+        }
     }
 
     fun clearDecoders() {

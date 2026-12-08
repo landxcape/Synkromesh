@@ -2,6 +2,8 @@ package com.landxcape.synkromesh.data.datasource.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Locale
@@ -38,9 +40,11 @@ class TacticalVoiceCueEngine @Inject constructor(
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts?.let { engine ->
-                val result = engine.setLanguage(Locale.US)
+                var result = engine.setLanguage(Locale.US)
+                if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    result = engine.setLanguage(Locale.getDefault())
+                }
                 if (result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED) {
-                    // Set speech rate slightly faster (1.1x) for snappy cockpit updates
                     engine.setSpeechRate(1.1f)
                     engine.setPitch(1.0f)
                     val attributes = AudioAttributes.Builder()
@@ -62,11 +66,14 @@ class TacticalVoiceCueEngine @Inject constructor(
         if (lastTime != null && now - lastTime < CUE_COOLDOWN_MS) return
 
         lastCueTimes[cueKey] = now
-        tts?.speak(phrase, TextToSpeech.QUEUE_ADD, null, cueKey)
+        val params = Bundle().apply {
+            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_VOICE_CALL)
+        }
+        tts?.speak(phrase, TextToSpeech.QUEUE_ADD, params, cueKey)
     }
 
     fun announcePeerJoined(callsign: String, channel: Int) {
-        speak("peer_join_$callsign", "$callsign joined channel 0$channel")
+        speak("peer_join_$callsign", "$callsign joined channel $channel")
     }
 
     fun announcePeerLost(callsign: String) {
