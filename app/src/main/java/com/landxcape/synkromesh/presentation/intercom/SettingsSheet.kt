@@ -1,7 +1,9 @@
 package com.landxcape.synkromesh.presentation.intercom
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.provider.Settings
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -55,6 +57,7 @@ import com.landxcape.synkromesh.presentation.intercom.components.AboutAndUpdateC
 import com.landxcape.synkromesh.presentation.theme.AccentAmber
 import com.landxcape.synkromesh.presentation.theme.AccentCyan
 import com.landxcape.synkromesh.presentation.theme.AccentGreen
+import com.landxcape.synkromesh.presentation.theme.AccentRed
 import com.landxcape.synkromesh.presentation.theme.DarkBackground
 import com.landxcape.synkromesh.presentation.theme.DarkSurface
 import com.landxcape.synkromesh.presentation.theme.DarkSurfaceElevated
@@ -86,6 +89,9 @@ fun SettingsSheet(
     onDismiss: () -> Unit,
     sheetState: SheetState,
     updateStatus: UpdateStatus = UpdateStatus.Idle,
+    errorMessage: String? = null,
+    onClearError: () -> Unit = {},
+    onShareDiagnostics: () -> Unit = {},
     onEvent: ((IntercomUiEvent) -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -122,6 +128,49 @@ fun SettingsSheet(
             }
 
             Spacer(modifier = Modifier.height(16.dp))
+
+            if (errorMessage != null) {
+                val isBtMissing = errorMessage.startsWith("NO_BT_HEADSET")
+                val cleanMsg = errorMessage.removePrefix("NO_BT_HEADSET: ").trim()
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 14.dp),
+                    colors = CardDefaults.cardColors(containerColor = AccentRed.copy(alpha = 0.14f)),
+                    border = BorderStroke(1.dp, AccentRed),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = cleanMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            if (isBtMissing) {
+                                OutlinedButton(
+                                    onClick = {
+                                        try {
+                                            context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                        } catch (_: ActivityNotFoundException) {}
+                                    }
+                                ) {
+                                    Text("Bluetooth Settings", fontSize = 11.sp)
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                            }
+                            OutlinedButton(onClick = onClearError) {
+                                Text("Dismiss", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
 
             // 1. Rider Profile Card
             SettingsSectionHeader(title = "Rider Profile")
@@ -364,7 +413,11 @@ fun SettingsSheet(
 
                     Spacer(modifier = Modifier.height(8.dp))
                     OutlinedButton(
-                        onClick = { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
+                        onClick = {
+                            try {
+                                context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                            } catch (_: ActivityNotFoundException) {}
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(8.dp)
                     ) {
@@ -405,6 +458,15 @@ fun SettingsSheet(
                     }
                     Icon(imageVector = Icons.Default.Security, contentDescription = "Review Permissions", tint = AccentCyan)
                 }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onShareDiagnostics,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("Share Field Diagnostics Log", fontSize = 12.sp, color = AccentCyan)
             }
 
             if (onEvent != null) {

@@ -1,5 +1,6 @@
 package com.landxcape.synkromesh.presentation.intercom.components
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
@@ -148,7 +149,9 @@ fun AboutAndUpdateCard(
             OutlinedButton(
                 onClick = {
                     val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/landxcape/Synkromesh"))
-                    context.startActivity(intent)
+                    try {
+                        context.startActivity(intent)
+                    } catch (_: ActivityNotFoundException) {}
                 },
                 modifier = Modifier
                     .fillMaxWidth()

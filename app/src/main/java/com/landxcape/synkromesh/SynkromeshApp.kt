@@ -1,7 +1,6 @@
 package com.landxcape.synkromesh
 
 import android.app.Application
-import com.landxcape.synkromesh.BuildConfig
 import dagger.hilt.android.HiltAndroidApp
 import org.osmdroid.config.Configuration
 import java.io.File
@@ -10,13 +9,16 @@ import java.io.File
 class SynkromeshApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        // Initialize OpenStreetMap configuration for offline tile caching
         val osmConfig = Configuration.getInstance()
         osmConfig.userAgentValue = "Synkromesh/${BuildConfig.VERSION_NAME}"
-        val tileCacheDir = File(filesDir, "osmdroid/tiles")
-        if (!tileCacheDir.exists()) {
-            tileCacheDir.mkdirs()
+        val osmBaseDir = File(cacheDir, "osmdroid").apply {
+            if (!exists()) mkdirs()
         }
+        val tileCacheDir = File(osmBaseDir, "tiles").apply {
+            if (!exists()) mkdirs()
+        }
+        osmConfig.osmdroidBasePath = osmBaseDir
         osmConfig.osmdroidTileCache = tileCacheDir
+        osmConfig.tileFileSystemCacheMaxBytes = 100L * 1024L * 1024L
     }
 }

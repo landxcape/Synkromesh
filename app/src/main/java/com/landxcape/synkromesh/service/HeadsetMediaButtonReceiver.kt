@@ -23,7 +23,7 @@ class HeadsetMediaButtonReceiver : BroadcastReceiver() {
                 intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
             }
 
-            if (keyEvent?.action == KeyEvent.ACTION_DOWN) {
+            if (keyEvent?.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
                 when (keyEvent.keyCode) {
                     KeyEvent.KEYCODE_HEADSETHOOK,
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,

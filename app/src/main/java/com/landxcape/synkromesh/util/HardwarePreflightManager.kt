@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
+import com.landxcape.synkromesh.domain.session.PreflightGateway
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,8 +23,10 @@ data class PreflightStatus(
     val hasRecordAudio: Boolean = false,
     val hasBluetoothConnect: Boolean = false,
     val hasBluetoothScan: Boolean = false,
+    val hasBluetoothAdvertise: Boolean = false,
     val hasNearbyWifiDevices: Boolean = false,
     val hasLocation: Boolean = false,
+    val requiresLocationForDiscovery: Boolean = false,
     val hasPostNotifications: Boolean = false,
     val isBluetoothEnabled: Boolean = false,
     val isWifiEnabled: Boolean = false,
@@ -33,8 +36,11 @@ data class PreflightStatus(
     val areCriticalPermissionsGranted: Boolean
         get() = hasRecordAudio &&
                 hasBluetoothConnect &&
+                hasBluetoothScan &&
+                hasBluetoothAdvertise &&
                 hasNearbyWifiDevices &&
-                hasPostNotifications
+                hasPostNotifications &&
+                (!requiresLocationForDiscovery || hasLocation)
 
     val areRadiosEnabled: Boolean
         get() = isBluetoothEnabled && isWifiEnabled
@@ -46,30 +52,35 @@ data class PreflightStatus(
 @Singleton
 class HardwarePreflightManager @Inject constructor(
     @ApplicationContext private val context: Context
-) {
-    private val _statusFlow = MutableStateFlow(computeStatus())
-    val statusFlow: StateFlow<PreflightStatus> = _statusFlow.asStateFlow()
+) : PreflightGateway {
+    companion object {
+        fun requiredPermissionsForSdk(sdkInt: Int): List<String> {
+            val permissions = mutableListOf(
+                Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+            if (sdkInt >= Build.VERSION_CODES.S) {
+                permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+                permissions.add(Manifest.permission.BLUETOOTH_SCAN)
+                permissions.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            }
+            if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
+                permissions.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            return permissions
+        }
+    }
 
-    fun refresh() {
+    private val _statusFlow = MutableStateFlow(computeStatus())
+    override val statusFlow: StateFlow<PreflightStatus> = _statusFlow.asStateFlow()
+
+    override fun refresh() {
         _statusFlow.value = computeStatus()
     }
 
-    fun getRequiredPermissions(): List<String> {
-        val permissions = mutableListOf<String>()
-        permissions.add(Manifest.permission.RECORD_AUDIO)
-        permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        permissions.add(Manifest.permission.ACCESS_COARSE_LOCATION)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
-            permissions.add(Manifest.permission.BLUETOOTH_SCAN)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        return permissions
-    }
+    override fun getRequiredPermissions(): List<String> = requiredPermissionsForSdk(Build.VERSION.SDK_INT)
 
     private fun isPermissionGranted(permission: String): Boolean {
         return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
@@ -77,27 +88,14 @@ class HardwarePreflightManager @Inject constructor(
 
     private fun computeStatus(): PreflightStatus {
         val hasRecordAudio = isPermissionGranted(Manifest.permission.RECORD_AUDIO)
-        val hasBluetoothConnect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            isPermissionGranted(Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            true
-        }
-        val hasBluetoothScan = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            isPermissionGranted(Manifest.permission.BLUETOOTH_SCAN)
-        } else {
-            true
-        }
-        val hasNearbyWifi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            isPermissionGranted(Manifest.permission.NEARBY_WIFI_DEVICES)
-        } else {
-            true
-        }
+        val isSOrAbove = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val isTiramisuOrAbove = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        val hasBluetoothConnect = if (isSOrAbove) isPermissionGranted(Manifest.permission.BLUETOOTH_CONNECT) else true
+        val hasBluetoothScan = if (isSOrAbove) isPermissionGranted(Manifest.permission.BLUETOOTH_SCAN) else true
+        val hasBluetoothAdvertise = if (isSOrAbove) isPermissionGranted(Manifest.permission.BLUETOOTH_ADVERTISE) else true
+        val hasNearbyWifi = if (isTiramisuOrAbove) isPermissionGranted(Manifest.permission.NEARBY_WIFI_DEVICES) else true
         val hasLocation = isPermissionGranted(Manifest.permission.ACCESS_FINE_LOCATION)
-        val hasPostNotifications = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            isPermissionGranted(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            true
-        }
+        val hasPostNotifications = if (isTiramisuOrAbove) isPermissionGranted(Manifest.permission.POST_NOTIFICATIONS) else true
 
         val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val bluetoothAdapter = bluetoothManager?.adapter
@@ -116,8 +114,10 @@ class HardwarePreflightManager @Inject constructor(
             hasRecordAudio = hasRecordAudio,
             hasBluetoothConnect = hasBluetoothConnect,
             hasBluetoothScan = hasBluetoothScan,
+            hasBluetoothAdvertise = hasBluetoothAdvertise,
             hasNearbyWifiDevices = hasNearbyWifi,
             hasLocation = hasLocation,
+            requiresLocationForDiscovery = !isTiramisuOrAbove,
             hasPostNotifications = hasPostNotifications,
             isBluetoothEnabled = isBluetoothEnabled,
             isWifiEnabled = isWifiEnabled,

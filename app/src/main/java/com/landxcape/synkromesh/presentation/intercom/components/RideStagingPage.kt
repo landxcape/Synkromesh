@@ -58,8 +58,11 @@ import com.landxcape.synkromesh.domain.model.HotspotClientState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,9 +77,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.landxcape.synkromesh.domain.model.GroupingMode
 import com.landxcape.synkromesh.domain.model.IntercomMode
 import com.landxcape.synkromesh.domain.model.MeshState
-import com.landxcape.synkromesh.presentation.intercom.GroupingMode
 import com.landxcape.synkromesh.presentation.intercom.IntercomUiEvent
 import com.landxcape.synkromesh.presentation.intercom.IntercomUiState
 import com.landxcape.synkromesh.presentation.theme.AccentAmber
@@ -112,22 +115,23 @@ fun RideStagingPage(
 
     // Map GroupingMode to Page Index: 0 -> AUDIO, 1 -> OPEN_MESH, 2 -> LEAD, 3 -> JOIN
     val initialPage = when (uiState.groupingMode) {
-        GroupingMode.OPEN_MESH -> 0 // Open on Audio & Preflight by default for hardware readiness
+        GroupingMode.OPEN_MESH -> 0
         GroupingMode.LEAD -> 2
         GroupingMode.JOIN -> 3
     }
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { 4 })
+    val latestGroupingMode by rememberUpdatedState(uiState.groupingMode)
 
-    // Synchronize pager swipe with ViewModel groupingMode ONLY when page settles smoothly
+    // Synchronize pager swipe with ViewModel groupingMode ONLY on tabs 1..3 (Tab 0 AUDIO preserves active grouping/token)
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.settledPage }.collect { page ->
             val targetMode = when (page) {
-                0, 1 -> GroupingMode.OPEN_MESH
+                1 -> GroupingMode.OPEN_MESH
                 2 -> GroupingMode.LEAD
                 3 -> GroupingMode.JOIN
-                else -> GroupingMode.OPEN_MESH
+                else -> null
             }
-            if (targetMode != uiState.groupingMode) {
+            if (targetMode != null && targetMode != latestGroupingMode) {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onEvent(IntercomUiEvent.SelectGroupingMode(targetMode))
             }
@@ -135,14 +139,18 @@ fun RideStagingPage(
     }
 
     // Keep pager synced if external state changes groupingMode (e.g. from QR scan)
+    var lastObservedMode by remember { mutableStateOf(uiState.groupingMode) }
     LaunchedEffect(uiState.groupingMode) {
-        val expectedPage = when (uiState.groupingMode) {
-            GroupingMode.OPEN_MESH -> if (pagerState.currentPage in 0..1) pagerState.currentPage else 1
-            GroupingMode.LEAD -> 2
-            GroupingMode.JOIN -> 3
-        }
-        if (pagerState.settledPage != expectedPage && pagerState.targetPage != expectedPage && !pagerState.isScrollInProgress) {
-            pagerState.animateScrollToPage(expectedPage)
+        if (uiState.groupingMode != lastObservedMode) {
+            lastObservedMode = uiState.groupingMode
+            val expectedPage = when (uiState.groupingMode) {
+                GroupingMode.OPEN_MESH -> if (pagerState.currentPage in 0..1) pagerState.currentPage else 1
+                GroupingMode.LEAD -> 2
+                GroupingMode.JOIN -> 3
+            }
+            if (pagerState.settledPage != expectedPage && pagerState.targetPage != expectedPage && !pagerState.isScrollInProgress) {
+                pagerState.animateScrollToPage(expectedPage)
+            }
         }
     }
 
@@ -211,27 +219,31 @@ fun RideStagingPage(
                     2 -> LeadPackContent(
                         channel = uiState.rideChannel,
                         callsign = uiState.callsign,
-                        hotspotSsid = uiState.hotspotSsid,
-                        hotspotPassword = uiState.hotspotPassword,
                         packToken = uiState.packToken,
-                        isHotspotActive = uiState.isHotspotActive,
-                        isHotspotStarting = uiState.isHotspotStarting,
                         riderCount = uiState.riders.size,
-                        onToggleHotspot = { onEvent(IntercomUiEvent.ToggleHotspotClicked) }
+                        onRegenerateToken = { onEvent(IntercomUiEvent.RegenerateLeadToken) }
                     )
                     3 -> JoinPackContent(
                         rideChannel = uiState.rideChannel,
                         meshState = uiState.meshState,
                         clientState = uiState.hotspotClientState,
                         connectedSsid = uiState.connectedHotspotSsid,
+                        packToken = uiState.packToken,
+                        joinedLeadCallsign = uiState.joinedLeadCallsign,
+                        groupingMode = uiState.groupingMode,
                         onScanQr = onScanQr,
+                        onClearPair = { onEvent(IntercomUiEvent.ClearJoinedPack) },
                         onDisconnect = { onEvent(IntercomUiEvent.DisconnectHotspotClicked) }
                     )
                 }
             }
 
-            // Clearance for bottom pinned launch action button
-            Spacer(modifier = Modifier.height(78.dp))
+            // Clearance for bottom pinned launch action console + system navigation bar
+            Spacer(
+                modifier = Modifier
+                    .navigationBarsPadding()
+                    .height(86.dp)
+            )
         }
 
         // 4. Bottom-Pinned Hero Action Console
@@ -242,6 +254,12 @@ fun RideStagingPage(
             color = DarkBackground.copy(alpha = 0.98f),
             border = BorderStroke(1.dp, BorderSubtle)
         ) {
+            val formattedCh = if (uiState.rideChannel < 10) "0${uiState.rideChannel}" else "${uiState.rideChannel}"
+            val activeLabel = when (uiState.groupingMode) {
+                GroupingMode.OPEN_MESH -> "ENGAGE OPEN MESH // CH $formattedCh"
+                GroupingMode.LEAD -> "START LEAD PACK // CH $formattedCh"
+                GroupingMode.JOIN -> "START JOINED PACK // CH $formattedCh"
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -251,13 +269,13 @@ fun RideStagingPage(
                 PrecisionActionButton(
                     text = "START INTERCOM",
                     subtext = when (pagerState.targetPage) {
-                        0 -> "ENGAGE MESH // AUDIO PREFLIGHT READY"
-                        1 -> "ENGAGE OPEN MESH // CH 0${uiState.rideChannel}"
-                        2 -> "BROADCASTING LEAD PACK // CH 0${uiState.rideChannel}"
-                        3 -> "AUTO-SYNC WITH LEAD // CH 0${uiState.rideChannel}"
-                        else -> "ENGAGE MESH"
+                        0 -> "$activeLabel (AUDIO READY)"
+                        1 -> "ENGAGE OPEN MESH // CH $formattedCh"
+                        2 -> "START LEAD PACK // CH $formattedCh"
+                        3 -> "START JOINED PACK // CH $formattedCh"
+                        else -> activeLabel
                     },
-                    isOnline = pagerState.targetPage == 2 && uiState.isHotspotActive,
+                    isOnline = pagerState.targetPage == 2 && uiState.packToken != null,
                     isLoading = uiState.isSessionEngaging,
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -1089,23 +1107,19 @@ private fun OpenMeshContent(
 private fun LeadPackContent(
     channel: Int,
     callsign: String,
-    hotspotSsid: String?,
-    hotspotPassword: String?,
     packToken: String?,
-    isHotspotActive: Boolean,
-    isHotspotStarting: Boolean,
     riderCount: Int,
-    onToggleHotspot: () -> Unit
+    onRegenerateToken: () -> Unit
 ) {
     val scrollState = rememberScrollState()
-    val qrData = remember(channel, callsign, hotspotSsid, hotspotPassword, packToken, isHotspotActive) {
-        if (!isHotspotActive || hotspotSsid.isNullOrBlank()) null
+    val qrData = remember(channel, callsign, packToken) {
+        if (packToken.isNullOrBlank()) null
         else RideQrData(
             channel = channel,
             callsign = callsign,
-            ssid = hotspotSsid,
-            password = hotspotPassword,
-            packToken = packToken
+            packToken = packToken,
+            protocolVersion = 2,
+            appVersion = BuildConfig.VERSION_NAME
         )
     }
 
@@ -1119,224 +1133,88 @@ private fun LeadPackContent(
             .padding(horizontal = 20.dp, vertical = 4.dp)
             .verticalScroll(scrollState),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-            // Header: Hotspot State
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
                                 .size(6.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isHotspotStarting -> AccentAmber
-                                        isHotspotActive -> AccentGreen
-                                        else -> TextMuted
-                                    }
-                                )
+                                .background(if (packToken != null) AccentGreen else AccentAmber)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = when {
-                                isHotspotStarting -> "HOTSPOT INITIALIZING..."
-                                isHotspotActive -> "HOTSPOT BROADCASTING"
-                                else -> "HOTSPOT OFF"
-                            },
+                            text = if (packToken != null) "LEAD PACK READY • NEARBY P2P STAR" else "GENERATING PACK KEY...",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = when {
-                                isHotspotStarting -> AccentAmber
-                                isHotspotActive -> AccentGreen
-                                else -> TextMuted
-                            }
+                            color = if (packToken != null) AccentGreen else AccentAmber
                         )
                     }
                     Text(
-                        text = when {
-                            isHotspotStarting -> "Configuring SoftAP..."
-                            isHotspotActive -> (hotspotSsid ?: "Broadcasting...")
-                            else -> "Standby (Tap to Start)"
-                        },
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
+                        text = "Scan QR on follower bikes, then tap START INTERCOM",
+                        fontSize = 12.sp,
+                        color = TextSecondary
                     )
                 }
 
-                Switch(
-                    checked = isHotspotActive || isHotspotStarting,
-                    enabled = !isHotspotStarting,
-                    onCheckedChange = { onToggleHotspot() },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = TextPrimary,
-                        checkedTrackColor = if (isHotspotStarting) AccentAmber else AccentGreen,
-                        uncheckedThumbColor = TextMuted,
-                        uncheckedTrackColor = DarkSurfaceElevated
-                    )
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            if (isHotspotStarting) {
-                // Initializing / Loading Card
                 Surface(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp)),
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onRegenerateToken() },
                     color = DarkSurfaceElevated,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, AccentAmber)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(44.dp),
-                            color = AccentAmber,
-                            strokeWidth = 3.dp
-                        )
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "INITIALIZING LEAD HOTSPOT...",
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Black,
-                                letterSpacing = 0.5.sp,
-                                color = TextPrimary
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Allocating local Wi-Fi SoftAP and generating pack pairing matrix. Please wait...",
-                                fontSize = 12.sp,
-                                color = TextSecondary,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    }
-                }
-            } else if (!isHotspotActive) {
-                // Inactive Standby Card
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onToggleHotspot() },
-                    color = DarkSurfaceElevated,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, BorderFocus)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(DarkSurface),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.WifiTethering,
-                                contentDescription = null,
-                                tint = AccentAmber,
-                                modifier = Modifier.size(28.dp)
-                            )
-                        }
-
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "START LEAD HOTSPOT",
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Black,
-                                letterSpacing = 0.5.sp,
-                                color = TextPrimary
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Broadcast private Wi-Fi hotspot to generate your pack's pairing matrix and invite riders.",
-                                fontSize = 12.sp,
-                                color = TextSecondary,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-
-                        // Tactile Launch Button
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(46.dp)
-                                .clip(RoundedCornerShape(8.dp)),
-                            color = AccentGreen,
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "ACTIVATE HOTSPOT",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.sp,
-                                    color = Color.Black
-                                )
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Precision QR Frame - Full Width Adaptive Aspect Ratio
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1f)
-                        .clip(RoundedCornerShape(12.dp)),
-                    color = Color(0xFFF1F5F9),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(1.dp, BorderSubtle)
                 ) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (qrBitmap != null) {
-                            Image(
-                                bitmap = qrBitmap.asImageBitmap(),
-                                contentDescription = "Pairing Matrix",
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(10.dp)
-                            )
-                        } else {
-                            Text(
-                                text = "INITIALIZING MATRIX",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = Color.Black
-                            )
-                        }
-                    }
+                    Text(
+                        text = "NEW KEY",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = AccentCyan,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            // Precision QR Frame - Immediate v2 matrix
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .clip(RoundedCornerShape(12.dp)),
+                color = Color(0xFFF1F5F9),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, BorderSubtle)
+            ) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (qrBitmap != null) {
+                        Image(
+                            bitmap = qrBitmap.asImageBitmap(),
+                            contentDescription = "Pairing Matrix",
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(10.dp)
+                        )
+                    } else {
+                        Text(
+                            text = "INITIALIZING MATRIX",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = Color.Black
+                        )
+                    }
+                }
+            }
 
             // Live Telemetry Footer
             Row(
@@ -1371,10 +1249,15 @@ private fun JoinPackContent(
     meshState: MeshState,
     clientState: HotspotClientState,
     connectedSsid: String?,
+    packToken: String?,
+    joinedLeadCallsign: String?,
+    groupingMode: GroupingMode,
     onScanQr: () -> Unit,
+    onClearPair: () -> Unit,
     onDisconnect: () -> Unit
 ) {
     val scrollState = rememberScrollState()
+    val hasNearbyPackPairing = groupingMode == GroupingMode.JOIN && !packToken.isNullOrBlank()
 
     Column(
         modifier = Modifier
@@ -1395,15 +1278,112 @@ private fun JoinPackContent(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Scan the Lead Rider's pairing matrix to instantly join their private Wi-Fi mesh and sync channel.",
+                    text = "Scan the Lead Rider's QR code to sync pack key & channel for automatic background reconnection.",
                     fontSize = 12.sp,
                     color = TextSecondary,
                     textAlign = TextAlign.Center
                 )
             }
 
-            when (clientState) {
-                HotspotClientState.CONNECTING, HotspotClientState.RECONNECTING -> {
+            when {
+                hasNearbyPackPairing && clientState == HotspotClientState.IDLE -> {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp)),
+                        color = DarkSurfaceElevated,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, AccentGreen)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(DarkSurface),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.WifiTethering,
+                                    contentDescription = null,
+                                    tint = AccentGreen,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "PAIRED WITH LEAD PACK",
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Black,
+                                    letterSpacing = 0.5.sp,
+                                    color = AccentGreen
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Lead: ${joinedLeadCallsign ?: "Pack Lead"} • CH ${if (rideChannel < 10) "0$rideChannel" else "$rideChannel"}\nTap START INTERCOM below to connect.",
+                                    fontSize = 12.sp,
+                                    color = TextSecondary,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onClearPair() },
+                                    color = DarkSurface,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, BorderSubtle)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "CLEAR",
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextMuted
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onScanQr() },
+                                    color = DarkSurface,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, BorderFocus)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "SCAN ANOTHER",
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                clientState == HotspotClientState.CONNECTING || clientState == HotspotClientState.RECONNECTING -> {
                     // Connecting / Associating / Reconnecting Card
                     val isReconnecting = clientState == HotspotClientState.RECONNECTING
                     Surface(
@@ -1449,7 +1429,7 @@ private fun JoinPackContent(
                         }
                     }
                 }
-                HotspotClientState.CONNECTED -> {
+                clientState == HotspotClientState.CONNECTED -> {
                     // Connected Status Card
                     Surface(
                         modifier = Modifier
@@ -1547,7 +1527,7 @@ private fun JoinPackContent(
                         }
                     }
                 }
-                HotspotClientState.FAILED -> {
+                clientState == HotspotClientState.FAILED -> {
                     // Failed Status Card
                     Surface(
                         modifier = Modifier
@@ -1618,7 +1598,7 @@ private fun JoinPackContent(
                         }
                     }
                 }
-                HotspotClientState.IDLE -> {
+                else -> {
                     // Big Technical Scanner Trigger
                     Surface(
                         modifier = Modifier
@@ -1697,7 +1677,7 @@ private fun JoinPackContent(
                         color = TextMuted
                     )
                     Text(
-                        text = "CHANNEL 0$rideChannel",
+                        text = "CHANNEL ${if (rideChannel < 10) "0$rideChannel" else "$rideChannel"}",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,

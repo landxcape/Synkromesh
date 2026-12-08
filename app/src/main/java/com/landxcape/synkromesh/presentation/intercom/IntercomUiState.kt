@@ -3,6 +3,7 @@ package com.landxcape.synkromesh.presentation.intercom
 import com.landxcape.synkromesh.data.datasource.bluetooth.PairedHeadset
 import com.landxcape.synkromesh.data.datasource.update.AppUpdateInfo
 import com.landxcape.synkromesh.domain.model.AudioRoutingState
+import com.landxcape.synkromesh.domain.model.GroupingMode
 import java.io.File
 import com.landxcape.synkromesh.domain.model.HelmetAcousticProfile
 import com.landxcape.synkromesh.domain.model.HotspotClientState
@@ -17,12 +18,6 @@ import com.landxcape.synkromesh.util.RideQrData
 enum class CockpitPhase {
     STAGING,
     COCKPIT
-}
-
-enum class GroupingMode {
-    LEAD,
-    JOIN,
-    OPEN_MESH
 }
 
 sealed interface UpdateStatus {
@@ -74,6 +69,7 @@ data class IntercomUiState(
     val peers: List<MeshPeer> = emptyList(),
     val riders: List<Rider> = emptyList(),
     val packToken: String? = null,
+    val joinedLeadCallsign: String? = null,
     val errorMessage: String? = null,
     val isLowLatencyPowerMode: Boolean = true,
     val isSimulating: Boolean = false,
@@ -106,6 +102,9 @@ sealed interface IntercomUiEvent {
     data class SetPackToken(val token: String?) : IntercomUiEvent
     data class ConnectLeadHotspot(val ssid: String, val password: String? = null) : IntercomUiEvent
     data class ProcessScannedQr(val qrData: RideQrData) : IntercomUiEvent
+    data class ProcessQrUri(val rawUri: String) : IntercomUiEvent
+    data object RegenerateLeadToken : IntercomUiEvent
+    data object ClearJoinedPack : IntercomUiEvent
     data object EngageIntercom : IntercomUiEvent
     data object ReturnToStaging : IntercomUiEvent
     data object ToggleRadarOverlay : IntercomUiEvent

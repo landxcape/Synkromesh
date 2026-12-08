@@ -1,5 +1,6 @@
 package com.landxcape.synkromesh.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,36 +8,37 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.landxcape.synkromesh.R
 import com.landxcape.synkromesh.data.datasource.audio.AudioToneFeedbackGenerator
-import com.landxcape.synkromesh.data.datasource.audio.TacticalVoiceCueEngine
 import com.landxcape.synkromesh.data.datasource.audio.FeedbackTone
-import com.landxcape.synkromesh.domain.model.MeshState
-import com.landxcape.synkromesh.domain.model.TransmissionState
-import com.landxcape.synkromesh.domain.repository.AudioEngineRepository
-import com.landxcape.synkromesh.domain.repository.BluetoothScoRepository
+import com.landxcape.synkromesh.data.datasource.audio.TacticalVoiceCueEngine
+import com.landxcape.synkromesh.data.session.SessionController
+import com.landxcape.synkromesh.domain.model.SessionPhase
 import com.landxcape.synkromesh.domain.repository.IntercomRepository
 import com.landxcape.synkromesh.domain.repository.MeshNetworkRepository
 import com.landxcape.synkromesh.presentation.MainActivity
+import com.landxcape.synkromesh.util.DiagnosticsLogStore
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
@@ -44,13 +46,10 @@ import javax.inject.Inject
 class IntercomForegroundService : Service() {
 
     @Inject
+    lateinit var sessionController: SessionController
+
+    @Inject
     lateinit var intercomRepository: IntercomRepository
-
-    @Inject
-    lateinit var bluetoothScoRepository: BluetoothScoRepository
-
-    @Inject
-    lateinit var audioEngineRepository: AudioEngineRepository
 
     @Inject
     lateinit var meshNetworkRepository: MeshNetworkRepository
@@ -64,21 +63,20 @@ class IntercomForegroundService : Service() {
     @Inject
     lateinit var tacticalVoiceCueEngine: TacticalVoiceCueEngine
 
-    private val serviceScope = CoroutineScope(Dispatchers.Default + Job())
+    @Inject
+    lateinit var diagnostics: DiagnosticsLogStore
+
+    private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private var peerMonitoringJob: Job? = null
-    private var powerMonitorJob: Job? = null
-    private var audioActivityMonitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
     @Volatile
-    private var lastAudioActivityTimestampMs = System.currentTimeMillis()
-
-    @Volatile
-    private var isLowLatencyMode = true
+    private var lastNotificationStatusText: String? = null
 
     companion object {
+        private const val TAG = "IntercomService"
         const val CHANNEL_ID = "synkromesh_intercom_channel"
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "ACTION_START_INTERCOM"
@@ -99,87 +97,85 @@ class IntercomForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                teardownServiceSession()
-                return START_NOT_STICKY
-            }
-            ACTION_STOP_AND_EXIT -> {
-                teardownServiceSession()
-                val exitIntent = Intent(this, com.landxcape.synkromesh.presentation.MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    putExtra(com.landxcape.synkromesh.presentation.MainActivity.EXTRA_EXIT, true)
-                }
-                startActivity(exitIntent)
+        if (intent == null) {
+            diagnostics.warn(TAG, "Null intent onStartCommand; stopping service")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        when (intent.action) {
+            ACTION_STOP, ACTION_STOP_AND_EXIT -> {
+                handleStopAction()
                 return START_NOT_STICKY
             }
             else -> {
-                startForegroundWithNotification()
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    diagnostics.warn(TAG, "RECORD_AUDIO missing; refusing foreground promotion")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (!startForegroundWithNotification()) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 headsetMediaButtonManager.activateMediaSession()
                 startPeerNotificationMonitoring()
-                startAdaptivePowerMonitoring()
+                return START_NOT_STICKY
             }
         }
-        return START_STICKY
     }
 
-    private fun teardownServiceSession() {
+    private fun handleStopAction() {
         peerMonitoringJob?.cancel()
         peerMonitoringJob = null
-        powerMonitorJob?.cancel()
-        powerMonitorJob = null
-        audioActivityMonitorJob?.cancel()
-        audioActivityMonitorJob = null
-        isLowLatencyMode = true
-        _isLowLatencyModeFlow.value = true
-        serviceScope.launch {
-            meshNetworkRepository.stopMeshSession()
-            audioEngineRepository.stopAudioEngine()
-            bluetoothScoRepository.stopBluetoothSco()
-            intercomRepository.stopIntercomSession()
-            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            audioManager?.mode = AudioManager.MODE_NORMAL
-        }
         headsetMediaButtonManager.deactivateMediaSession()
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wifiLock?.let { if (it.isHeld) it.release() }
-        multicastLock?.let { if (it.isHeld) it.release() }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        serviceScope.launch {
+            withContext(NonCancellable) {
+                runCatching { sessionController.standbySession() }
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     private fun startPeerNotificationMonitoring() {
-        peerMonitoringJob?.cancel()
+        if (peerMonitoringJob?.isActive == true) return
         val knownPeers = mutableMapOf<String, String>()
+        val batteryAlerted = mutableSetOf<String>()
         peerMonitoringJob = serviceScope.launch {
             meshNetworkRepository.observePeers().collect { peers ->
+                val activeChannel = (sessionController.sessionPhase.value as? SessionPhase.Active)?.channel ?: 1
                 val currentPeers = peers.associate { it.id to it.callsign }
                 for (peer in peers) {
                     if (!knownPeers.containsKey(peer.id)) {
-                        tacticalVoiceCueEngine.announcePeerJoined(peer.callsign, 1)
-                        if (peer.hopCount > 1) {
-                            tacticalVoiceCueEngine.announceRelayEngaged(peer.callsign, peer.hopCount)
-                        }
+                        tacticalVoiceCueEngine.announcePeerJoined(peer.callsign, activeChannel)
                     }
-                    if (peer.batteryPercent != null && peer.batteryPercent!! <= 20) {
-                        tacticalVoiceCueEngine.announceBatteryCritical(peer.callsign, peer.batteryPercent!!)
+                    val bat = peer.batteryPercent
+                    if (bat != null && bat <= 20 && batteryAlerted.add(peer.id)) {
+                        tacticalVoiceCueEngine.announceBatteryCritical(peer.callsign, bat)
+                    } else if (bat != null && bat > 25) {
+                        batteryAlerted.remove(peer.id)
                     }
                 }
                 for ((oldId, oldCallsign) in knownPeers) {
                     if (!currentPeers.containsKey(oldId)) {
                         tacticalVoiceCueEngine.announcePeerLost(oldCallsign)
+                        batteryAlerted.remove(oldId)
                     }
                 }
                 knownPeers.clear()
                 knownPeers.putAll(currentPeers)
 
-                val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 val statusText = if (peers.isEmpty()) {
                     "Mesh Searching • Helmet SCO Ready"
                 } else {
                     "Mesh Active • ${peers.size} Rider(s) Connected"
                 }
-                notificationManager.notify(NOTIFICATION_ID, buildNotification(statusText))
+                if (statusText != lastNotificationStatusText) {
+                    lastNotificationStatusText = statusText
+                    val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    notificationManager.notify(NOTIFICATION_ID, buildNotification(statusText))
+                }
             }
         }
     }
@@ -195,17 +191,25 @@ class IntercomForegroundService : Service() {
         }
     }
 
-    private fun startForegroundWithNotification() {
-        val notification = buildNotification("Intercom Active - Helmet SCO & Mesh Ready")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+    private fun startForegroundWithNotification(): Boolean {
+        val initialStatus = "Intercom Active - Helmet SCO & Mesh Ready"
+        lastNotificationStatusText = initialStatus
+        val notification = buildNotification(initialStatus)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                }
+                startForeground(NOTIFICATION_ID, notification, serviceType)
             } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                startForeground(NOTIFICATION_ID, notification)
             }
-            startForeground(NOTIFICATION_ID, notification, serviceType)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+            true
+        } catch (t: Throwable) {
+            diagnostics.error(TAG, "startForeground failed", t)
+            false
         }
     }
 
@@ -213,15 +217,17 @@ class IntercomForegroundService : Service() {
         val openAppIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val stopExitIntent = PendingIntent.getService(
+        val stopIntent = PendingIntent.getService(
             this,
             2,
             Intent(this, IntercomForegroundService::class.java).apply {
-                action = ACTION_STOP_AND_EXIT
+                action = ACTION_STOP
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
@@ -236,10 +242,10 @@ class IntercomForegroundService : Service() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
-                "STOP & EXIT",
-                stopExitIntent
+                "STOP INTERCOM",
+                stopIntent
             )
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
 
@@ -267,21 +273,7 @@ class IntercomForegroundService : Service() {
     }
 
     private fun acquireWifiLock() {
-        setWifiLockMode(lowLatency = true)
-    }
-
-    private fun notifyAudioActivity() {
-        lastAudioActivityTimestampMs = System.currentTimeMillis()
-        if (!isLowLatencyMode) {
-            setWifiLockMode(lowLatency = true)
-        }
-    }
-
-    private fun setWifiLockMode(lowLatency: Boolean) {
-        if (isLowLatencyMode == lowLatency && wifiLock?.isHeld == true) return
-        isLowLatencyMode = lowLatency
-        _isLowLatencyModeFlow.value = lowLatency
-        wifiLock?.let { if (it.isHeld) it.release() }
+        if (wifiLock?.isHeld == true) return
         val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val lockType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             WifiManager.WIFI_MODE_FULL_LOW_LATENCY
@@ -293,27 +285,7 @@ class IntercomForegroundService : Service() {
             setReferenceCounted(false)
             acquire()
         }
-    }
-
-    private fun startAdaptivePowerMonitoring() {
-        audioActivityMonitorJob?.cancel()
-        audioActivityMonitorJob = serviceScope.launch {
-            launch {
-                meshNetworkRepository.observeIncomingAudioPackets().collect {
-                    notifyAudioActivity()
-                }
-            }
-            launch {
-                intercomRepository.observeTransmissionState().collect { txState ->
-                    if (txState == TransmissionState.TRANSMITTING) {
-                        notifyAudioActivity()
-                    }
-                }
-            }
-        }
-
-        // Active session maintains low-latency Wi-Fi lock and unthrottled UDP reception
-        setWifiLockMode(lowLatency = true)
+        _isLowLatencyModeFlow.value = true
     }
 
     private fun acquireMulticastLock() {
@@ -330,47 +302,31 @@ class IntercomForegroundService : Service() {
         super.onTaskRemoved(rootIntent)
         peerMonitoringJob?.cancel()
         peerMonitoringJob = null
-        powerMonitorJob?.cancel()
-        powerMonitorJob = null
-        audioActivityMonitorJob?.cancel()
-        audioActivityMonitorJob = null
-        isLowLatencyMode = true
-        _isLowLatencyModeFlow.value = true
         runBlocking {
             withTimeoutOrNull(2000L) {
-                meshNetworkRepository.stopMeshSession()
-                audioEngineRepository.stopAudioEngine()
-                bluetoothScoRepository.stopBluetoothSco()
-                intercomRepository.stopIntercomSession()
+                sessionController.standbySession()
             }
         }
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        audioManager?.mode = AudioManager.MODE_NORMAL
         headsetMediaButtonManager.deactivateMediaSession()
+        releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
         peerMonitoringJob?.cancel()
-        powerMonitorJob?.cancel()
-        audioActivityMonitorJob?.cancel()
-        isLowLatencyMode = true
-        _isLowLatencyModeFlow.value = true
+        peerMonitoringJob = null
+        headsetMediaButtonManager.onButtonClickListener = null
         headsetMediaButtonManager.deactivateMediaSession()
-        wakeLock?.let {
-            if (it.isHeld) it.release()
-        }
-        wifiLock?.let {
-            if (it.isHeld) it.release()
-        }
-        multicastLock?.let {
-            if (it.isHeld) it.release()
-        }
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        audioManager?.mode = AudioManager.MODE_NORMAL
+        releaseLocks()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun releaseLocks() {
+        wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
+        wifiLock?.let { if (it.isHeld) runCatching { it.release() } }
+        multicastLock?.let { if (it.isHeld) runCatching { it.release() } }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

@@ -1,10 +1,12 @@
 package com.landxcape.synkromesh.service
 
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.Build
 import android.view.KeyEvent
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
@@ -21,33 +23,40 @@ class HeadsetMediaButtonManager @Inject constructor(
     fun activateMediaSession() {
         if (mediaSession != null) return
 
-        val mediaButtonIntent = Intent(Intent.ACTION_MEDIA_BUTTON, null, context, HeadsetMediaButtonReceiver::class.java)
-        val pendingIntent = PendingIntent.getBroadcast(
-            context,
-            0,
-            mediaButtonIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
+        val receiverComponent = ComponentName(context, HeadsetMediaButtonReceiver::class.java)
         val session = MediaSession(context, "SynkromeshMediaSession").apply {
-            @Suppress("DEPRECATION")
-            setMediaButtonReceiver(pendingIntent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setMediaButtonBroadcastReceiver(receiverComponent)
+            } else {
+                val mediaButtonIntent = Intent(Intent.ACTION_MEDIA_BUTTON, null, context, HeadsetMediaButtonReceiver::class.java)
+                val pendingIntent = PendingIntent.getBroadcast(
+                    context,
+                    0,
+                    mediaButtonIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                @Suppress("DEPRECATION")
+                setMediaButtonReceiver(pendingIntent)
+            }
+
             setCallback(object : MediaSession.Callback() {
                 override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                    val keyEvent = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    val keyEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
                     } else {
                         @Suppress("DEPRECATION")
                         mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                     }
 
-                    if (keyEvent?.action == KeyEvent.ACTION_DOWN) {
+                    if (keyEvent != null) {
                         when (keyEvent.keyCode) {
                             KeyEvent.KEYCODE_HEADSETHOOK,
                             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                             KeyEvent.KEYCODE_MEDIA_PLAY,
                             KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                                onButtonClickListener?.invoke()
+                                if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                                    onButtonClickListener?.invoke()
+                                }
                                 return true
                             }
                         }

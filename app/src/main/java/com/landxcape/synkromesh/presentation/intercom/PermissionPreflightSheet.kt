@@ -1,6 +1,7 @@
 package com.landxcape.synkromesh.presentation.intercom
 
 import android.bluetooth.BluetoothAdapter
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -126,9 +127,9 @@ fun PermissionPreflightSheet(
 
             PreflightItemRow(
                 title = "Bluetooth Headset & SCO",
-                subtitle = "Routes mic/speakers to your motorcycle helmet",
+                subtitle = "Routes mic/speakers and discovery to helmet & peers",
                 icon = Icons.Default.Bluetooth,
-                isReady = status.hasBluetoothConnect && status.isBluetoothEnabled
+                isReady = status.hasBluetoothConnect && status.hasBluetoothScan && status.hasBluetoothAdvertise && status.isBluetoothEnabled
             )
 
             PreflightItemRow(
@@ -162,7 +163,7 @@ fun PermissionPreflightSheet(
             Spacer(modifier = Modifier.height(20.dp))
 
             // Action Buttons
-            if (!status.areCriticalPermissionsGranted) {
+            if (!status.areCriticalPermissionsGranted || !status.hasLocation) {
                 Button(
                     onClick = { permissionLauncher.launch(requiredPermissions.toTypedArray()) },
                     modifier = Modifier.fillMaxWidth(),
@@ -177,8 +178,20 @@ fun PermissionPreflightSheet(
             if (!status.isBluetoothEnabled) {
                 Button(
                     onClick = {
-                        val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
-                        bluetoothEnableLauncher.launch(intent)
+                        if (!status.hasBluetoothConnect) {
+                            permissionLauncher.launch(requiredPermissions.toTypedArray())
+                        } else {
+                            try {
+                                val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                                bluetoothEnableLauncher.launch(intent)
+                            } catch (_: SecurityException) {
+                                permissionLauncher.launch(requiredPermissions.toTypedArray())
+                            } catch (_: ActivityNotFoundException) {
+                                try {
+                                    context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                } catch (_: ActivityNotFoundException) {}
+                            }
+                        }
                     },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -197,7 +210,9 @@ fun PermissionPreflightSheet(
                         } else {
                             Intent(Settings.ACTION_WIFI_SETTINGS)
                         }
-                        context.startActivity(intent)
+                        try {
+                            context.startActivity(intent)
+                        } catch (_: ActivityNotFoundException) {}
                     },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -208,13 +223,31 @@ fun PermissionPreflightSheet(
                 Spacer(modifier = Modifier.height(8.dp))
             }
 
+            if (!status.isLocationEnabled) {
+                Button(
+                    onClick = {
+                        try {
+                            context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                        } catch (_: ActivityNotFoundException) {}
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentAmber, contentColor = DarkBackground)
+                ) {
+                    Text("Turn On Location", fontWeight = FontWeight.Bold)
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
             if (!status.isBatteryOptimizationIgnored) {
                 OutlinedButton(
                     onClick = {
                         val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                             data = Uri.parse("package:${context.packageName}")
                         }
-                        context.startActivity(intent)
+                        try {
+                            context.startActivity(intent)
+                        } catch (_: ActivityNotFoundException) {}
                     },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
@@ -230,7 +263,9 @@ fun PermissionPreflightSheet(
                     val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                         data = Uri.parse("package:${context.packageName}")
                     }
-                    context.startActivity(intent)
+                    try {
+                        context.startActivity(intent)
+                    } catch (_: ActivityNotFoundException) {}
                 },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)

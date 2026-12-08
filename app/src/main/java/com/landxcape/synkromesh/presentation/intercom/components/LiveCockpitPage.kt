@@ -301,7 +301,7 @@ private fun CockpitStatusStrip(
             // Left: Channel and Mesh Node count
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "CH 0$channel",
+                    text = if (channel < 10) "CH 0$channel" else "CH $channel",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Black,
@@ -556,10 +556,13 @@ private fun VoiceReticleInstrument(
                                     isPressedLocally = true
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onPttChange(true)
-                                    tryAwaitRelease()
-                                    isPressedLocally = false
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onPttChange(false)
+                                    try {
+                                        tryAwaitRelease()
+                                    } finally {
+                                        isPressedLocally = false
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onPttChange(false)
+                                    }
                                 }
                             )
                         }
@@ -655,7 +658,7 @@ private fun TacticalQuickSettingsSheet(
                     color = TextPrimary
                 )
                 Text(
-                    text = "Live In-Ride Routing // Channel 0${uiState.rideChannel}",
+                    text = "Live In-Ride Routing // Channel ${if (uiState.rideChannel < 10) "0${uiState.rideChannel}" else "${uiState.rideChannel}"}",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     color = TextMuted
@@ -1635,7 +1638,7 @@ private fun FullScreenTacticalMapOverlay(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "CH 0${uiState.rideChannel}",
+                        text = if (uiState.rideChannel < 10) "CH 0${uiState.rideChannel}" else "CH ${uiState.rideChannel}",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
@@ -1811,9 +1814,12 @@ private fun FullScreenTacticalMapOverlay(
                                         onPress = {
                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                             onEvent(IntercomUiEvent.PttPressed(true))
-                                            tryAwaitRelease()
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            onEvent(IntercomUiEvent.PttPressed(false))
+                                            try {
+                                                tryAwaitRelease()
+                                            } finally {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onEvent(IntercomUiEvent.PttPressed(false))
+                                            }
                                         }
                                     )
                                 }
@@ -1895,7 +1901,11 @@ private fun FullScreenTacticalMapOverlay(
                         border = BorderStroke(1.dp, BorderSubtle)
                     ) {
                         Text(
-                            text = uiState.selectedMode.name.take(3),
+                            text = when (uiState.selectedMode) {
+                                IntercomMode.PUSH_TO_TALK -> "PTT"
+                                IntercomMode.TOGGLE -> "TGL"
+                                IntercomMode.ALWAYS_ON -> "VOX"
+                            },
                             fontFamily = FontFamily.Monospace,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,

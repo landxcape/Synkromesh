@@ -1,5 +1,6 @@
 package com.landxcape.synkromesh.presentation.intercom
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -71,6 +72,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.landxcape.synkromesh.domain.model.GroupingMode
 import com.landxcape.synkromesh.presentation.intercom.components.LiveCockpitPage
 import com.landxcape.synkromesh.presentation.intercom.components.RideQrDialog
 import com.landxcape.synkromesh.presentation.intercom.components.RideStagingPage
@@ -81,8 +83,6 @@ import com.landxcape.synkromesh.presentation.theme.DarkSurfaceElevated
 import com.landxcape.synkromesh.presentation.theme.TextMuted
 import com.landxcape.synkromesh.presentation.theme.TextPrimary
 import com.landxcape.synkromesh.presentation.theme.TextSecondary
-import com.landxcape.synkromesh.service.IntercomForegroundService
-import com.landxcape.synkromesh.util.RideQrData
 import kotlinx.coroutines.launch
 
 /**
@@ -99,30 +99,12 @@ fun IntercomRoute(
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.onEvent(IntercomUiEvent.RefreshPreflightAndDevices)
-        if (uiState.isSessionActive) {
-            val refreshIntent = Intent(context, IntercomForegroundService::class.java).apply {
-                action = IntercomForegroundService.ACTION_START
-            }
-            ContextCompat.startForegroundService(context, refreshIntent)
-        }
-    }
-
-    LaunchedEffect(uiState.isSessionActive) {
-        val serviceIntent = Intent(context, IntercomForegroundService::class.java).apply {
-            action = if (uiState.isSessionActive) {
-                IntercomForegroundService.ACTION_START
-            } else {
-                IntercomForegroundService.ACTION_STOP
-            }
-        }
-        if (uiState.isSessionActive) {
-            ContextCompat.startForegroundService(context, serviceIntent)
-        } else {
-            context.startService(serviceIntent)
-        }
     }
 
     LaunchedEffect(uiState.errorMessage) {
+        if (uiState.isSettingsOpen || uiState.isPermissionSheetVisible) {
+            return@LaunchedEffect
+        }
         uiState.errorMessage?.let { error ->
             if (error.startsWith("NO_BT_HEADSET")) {
                 val cleanMsg = error.removePrefix("NO_BT_HEADSET: ").trim()
@@ -134,8 +116,8 @@ fun IntercomRoute(
                 if (result == SnackbarResult.ActionPerformed) {
                     try {
                         context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
-                    } catch (e: Exception) {
-                        context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                    } catch (_: Exception) {
+                        runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS)) }
                     }
                 }
             } else {
@@ -149,13 +131,22 @@ fun IntercomRoute(
         val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
             data = Uri.parse("package:${context.packageName}")
         }
-        context.startActivity(intent)
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {}
+        Unit
     }
 
     IntercomScreen(
         uiState = uiState,
         requiredPermissions = viewModel.getRequiredPermissions(),
         onEvent = viewModel::onEvent,
+        onShareDiagnostics = {
+            try {
+                val shareIntent = viewModel.buildDiagnosticsShareIntent(context)
+                context.startActivity(Intent.createChooser(shareIntent, "Share Synkromesh Diagnostics"))
+            } catch (_: Exception) {}
+        },
         onRequestBatteryExemption = onRequestBatteryExemption,
         snackbarHostState = snackbarHostState,
         modifier = modifier
@@ -171,6 +162,7 @@ fun IntercomScreen(
     uiState: IntercomUiState,
     requiredPermissions: List<String>,
     onEvent: (IntercomUiEvent) -> Unit,
+    onShareDiagnostics: () -> Unit = {},
     onRequestBatteryExemption: () -> Unit,
     snackbarHostState: SnackbarHostState,
     modifier: Modifier = Modifier
@@ -194,25 +186,13 @@ fun IntercomScreen(
             scanner.startScan()
                 .addOnSuccessListener { barcode ->
                     val rawValue = barcode.rawValue ?: return@addOnSuccessListener
-                    val data = RideQrData.fromUriString(rawValue)
-                    if (data != null) {
-                        onEvent(IntercomUiEvent.ProcessScannedQr(data))
-                        coroutineScope.launch {
-                            val msg = if (!data.ssid.isNullOrBlank()) {
-                                "Found Lead Hotspot (${data.ssid}) for Channel ${data.channel}. Connecting..."
-                            } else {
-                                "Matched Channel ${data.channel} (Host: ${data.callsign})"
-                            }
-                            snackbarHostState.showSnackbar(msg)
-                        }
-                    } else {
-                        coroutineScope.launch {
-                            snackbarHostState.showSnackbar("Invalid Synkromesh QR Code")
-                        }
-                    }
+                    onEvent(IntercomUiEvent.ProcessQrUri(rawValue))
                 }
-                .addOnFailureListener {
-                    // Scanner dismissed or canceled
+                .addOnCanceledListener { }
+                .addOnFailureListener { err ->
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar("QR Scanner unavailable: ${err.message}")
+                    }
                 }
         } catch (e: Exception) {
             coroutineScope.launch {
@@ -277,6 +257,9 @@ fun IntercomScreen(
             onDismiss = { onEvent(IntercomUiEvent.SetSettingsVisible(false)) },
             sheetState = settingsSheetState,
             updateStatus = uiState.updateStatus,
+            errorMessage = uiState.errorMessage,
+            onClearError = { onEvent(IntercomUiEvent.ClearError) },
+            onShareDiagnostics = onShareDiagnostics,
             onEvent = onEvent
         )
     }
