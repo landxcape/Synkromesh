@@ -42,7 +42,8 @@ class LocalHotspotDriver @Inject constructor(
         _isHotspotStarting.value = true
         _hotspotError.value = null
 
-        manager.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
+        try {
+            manager.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
             override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation?) {
                 super.onStarted(reservation)
                 hotspotReservation = reservation
@@ -86,7 +87,13 @@ class LocalHotspotDriver @Inject constructor(
                 }
                 _hotspotError.value = err
             }
-        }, null)
+            }, null)
+        } catch (t: Throwable) {
+            _isHotspotStarting.value = false
+            _isHotspotActive.value = false
+            _hotspotError.value = t.message ?: "Hotspot failed to start"
+            throw t
+        }
     }
 
     fun stopLocalHotspot(): Result<Unit> = runCatching {

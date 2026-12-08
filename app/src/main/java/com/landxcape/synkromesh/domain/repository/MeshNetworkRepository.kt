@@ -1,5 +1,6 @@
 package com.landxcape.synkromesh.domain.repository
 
+import com.landxcape.synkromesh.data.datasource.mesh.TransportEvent
 import com.landxcape.synkromesh.domain.model.AudioPacket
 import com.landxcape.synkromesh.domain.model.MeshPeer
 import com.landxcape.synkromesh.domain.model.MeshState
@@ -10,6 +11,7 @@ interface MeshNetworkRepository {
     fun observeMeshState(): Flow<MeshState>
     fun observePeers(): Flow<List<MeshPeer>>
     fun observeIncomingAudioPackets(): Flow<AudioPacket>
+    fun observeTransportEvents(): Flow<TransportEvent>
     fun observeIsHotspotActive(): Flow<Boolean>
     fun observeIsHotspotStarting(): Flow<Boolean>
     fun observeHotspotError(): Flow<String?>
@@ -19,7 +21,7 @@ interface MeshNetworkRepository {
     suspend fun startMeshSession(
         callsign: String,
         channel: Int = 1,
-        transportMode: TransportMode = TransportMode.DUAL
+        transportMode: TransportMode = TransportMode.NEARBY_CLUSTER
     ): Result<Unit>
     suspend fun stopMeshSession(): Result<Unit>
     suspend fun broadcastVoicePacket(packet: AudioPacket): Result<Unit>

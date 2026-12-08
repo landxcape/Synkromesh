@@ -10,6 +10,7 @@ import android.net.Network
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +29,7 @@ import java.net.NetworkInterface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -39,16 +41,18 @@ class UdpMeshSocketDriver @Inject constructor(
     companion object {
         const val UDP_PORT = 50005
         const val MAX_DATAGRAM_SIZE = 1024
-        const val DEFAULT_HOP_LIMIT: Byte = 3
+        const val DEFAULT_HOP_LIMIT: Byte = 1
         private const val MAGIC_HEADER: Short = 0x534D // 'SM' (SynkroMesh)
         private const val PACKET_TYPE_AUDIO: Byte = 0x01
         private const val PACKET_TYPE_HEARTBEAT: Byte = 0x02
     }
 
-    private val socketScope = CoroutineScope(Dispatchers.IO)
+    private val socketScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var socketJob: Job? = null
     private var cleanerJob: Job? = null
+    @Volatile
     private var datagramSocket: DatagramSocket? = null
+    private val heartbeatSequence = AtomicLong(0L)
 
     var localDeviceId: String = ""
         set(value) {
@@ -131,7 +135,8 @@ class UdpMeshSocketDriver @Inject constructor(
     private val _isSocketActive = MutableStateFlow(false)
     val isSocketActive: StateFlow<Boolean> = _isSocketActive.asStateFlow()
 
-    private var broadcastTarget: InetAddress = InetAddress.getByName("255.255.255.255")
+    @Volatile
+    private var broadcastTarget: InetAddress = InetAddress.getByAddress(byteArrayOf(-1, -1, -1, -1))
 
     fun setBroadcastTarget(ip: String?) {
         broadcastTarget = try {
@@ -194,6 +199,7 @@ class UdpMeshSocketDriver @Inject constructor(
                     val entry = iterator.next()
                     if (now - entry.value.lastSeenTimestampMs > 6000L) {
                         lastReceivedTimestamps.remove(entry.key)
+                        replayWindows.remove(entry.key)
                         iterator.remove()
                         changed = true
                     }
@@ -233,7 +239,7 @@ class UdpMeshSocketDriver @Inject constructor(
                 putLong(entry.value)
             }
         }
-        sendDatagram(PACKET_TYPE_HEARTBEAT, 0L, telemetryBuffer.array())
+        sendDatagram(PACKET_TYPE_HEARTBEAT, heartbeatSequence.incrementAndGet(), telemetryBuffer.array())
     }
 
     private fun getActiveBroadcastAddresses(): List<InetAddress> {
@@ -386,19 +392,16 @@ class UdpMeshSocketDriver @Inject constructor(
         buffer.get(rawPayload)
 
         val key = derivedEncryptionKey
-        val payload = if (key != null && rawPayload.isNotEmpty()) {
+        val payload = if (key != null) {
+            if (rawPayload.isEmpty()) return
             val decrypted = PayloadCipher.decrypt(key, senderDeviceId, seq, headerAad, rawPayload, salt = timestamp)
-            if (decrypted == null) {
-                // Cryptographic tag verification failed or wrong key: drop packet!
-                return
-            }
+                ?: return
             decrypted
         } else {
             rawPayload
         }
 
-        // CRITICAL 5: SLIDING-WINDOW REPLAY FILTER (Drops duplicate, stale, or replayed packets)
-        val replayWindow = replayWindows.computeIfAbsent(senderDeviceId) { ReplayWindow() }
+        val replayWindow = replayWindows.computeIfAbsent("${senderDeviceId}_$type") { ReplayWindow() }
         val prevTimestamp = lastReceivedTimestamps[senderDeviceId] ?: 0L
         if (seq in 1L..5L && replayWindow.getMaxSeq() > 64L && timestamp > prevTimestamp + 1500L) {
             // Peer restarted session with a fresh monotonic timestamp; reset window safely

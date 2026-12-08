@@ -10,7 +10,7 @@ class StartMeshSessionUseCase @Inject constructor(
     suspend operator fun invoke(
         callsign: String,
         channel: Int = 1,
-        transportMode: TransportMode = TransportMode.DUAL
+        transportMode: TransportMode = TransportMode.NEARBY_CLUSTER
     ): Result<Unit> {
         return meshNetworkRepository.startMeshSession(callsign, channel, transportMode)
     }

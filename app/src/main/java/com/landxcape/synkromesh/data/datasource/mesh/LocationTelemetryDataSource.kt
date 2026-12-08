@@ -7,6 +7,7 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.BatteryManager
 import android.os.Bundle
+import android.os.Looper
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -49,10 +50,20 @@ class LocationTelemetryDataSource @Inject constructor(
     private val _currentLocation = MutableStateFlow<RiderLocation?>(null)
     val currentLocation: StateFlow<RiderLocation?> = _currentLocation.asStateFlow()
 
+    @Volatile
     private var isListening = false
+
+    @Volatile
+    private var lastGpsFixTimeMs = 0L
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
+            val nowMs = System.currentTimeMillis()
+            if (location.provider == LocationManager.GPS_PROVIDER) {
+                lastGpsFixTimeMs = nowMs
+            } else if (location.provider == LocationManager.NETWORK_PROVIDER && nowMs - lastGpsFixTimeMs < 10_000L) {
+                return
+            }
             val speedKmh = if (location.hasSpeed()) (location.speed * 3.6f) else 0f
             val bearing = if (location.hasBearing()) location.bearing else 0f
             _currentLocation.value = RiderLocation(
@@ -77,47 +88,51 @@ class LocationTelemetryDataSource @Inject constructor(
         if (isListening) return
         val lm = locationManager ?: return
 
-        try {
-            // Check for last known location first for instantaneous startup
-            val lastGps = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-            val lastNetwork = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-            val bestLast = when {
-                lastGps != null && lastNetwork != null -> if (lastGps.time > lastNetwork.time) lastGps else lastNetwork
-                lastGps != null -> lastGps
-                else -> lastNetwork
-            }
-            if (bestLast != null) {
-                _currentLocation.value = RiderLocation(
-                    latitude = bestLast.latitude,
-                    longitude = bestLast.longitude,
-                    altitude = bestLast.altitude,
-                    speedKmh = if (bestLast.hasSpeed()) bestLast.speed * 3.6f else 0f,
-                    bearingDegrees = if (bestLast.hasBearing()) bestLast.bearing else 0f,
-                    batteryPercent = getBatteryPercentage()
-                )
-            }
+        val lastGps = runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
+        val lastNetwork = runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
+        val bestLast = when {
+            lastGps != null && lastNetwork != null -> if (lastGps.time > lastNetwork.time) lastGps else lastNetwork
+            lastGps != null -> lastGps
+            else -> lastNetwork
+        }
+        if (bestLast != null) {
+            _currentLocation.value = RiderLocation(
+                latitude = bestLast.latitude,
+                longitude = bestLast.longitude,
+                altitude = bestLast.altitude,
+                speedKmh = if (bestLast.hasSpeed()) bestLast.speed * 3.6f else 0f,
+                bearingDegrees = if (bestLast.hasBearing()) bestLast.bearing else 0f,
+                batteryPercent = getBatteryPercentage()
+            )
+        }
 
-            // Register for active updates (every 2 seconds or 2 meters)
-            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+        var registeredAny = false
+        val mainLooper = Looper.getMainLooper()
+        if (runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+            runCatching {
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
                     2000L,
                     2.0f,
-                    locationListener
+                    locationListener,
+                    mainLooper
                 )
+                registeredAny = true
             }
-            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+        }
+        if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+            runCatching {
                 lm.requestLocationUpdates(
                     LocationManager.NETWORK_PROVIDER,
                     3000L,
                     5.0f,
-                    locationListener
+                    locationListener,
+                    mainLooper
                 )
+                registeredAny = true
             }
-            isListening = true
-        } catch (_: SecurityException) {
-            // Location permission not yet granted
         }
+        isListening = registeredAny
     }
 
     fun stopLocationUpdates() {
@@ -147,7 +162,8 @@ class LocationTelemetryDataSource @Inject constructor(
 
             val a = sin(dLat / 2).pow(2.0) +
                     sin(dLon / 2).pow(2.0) * cos(rLat1) * cos(rLat2)
-            val c = 2 * atan2(sqrt(a), sqrt(1 - a))
+            val clampedA = a.coerceIn(0.0, 1.0)
+            val c = 2 * atan2(sqrt(clampedA), sqrt(1.0 - clampedA))
             return (EARTH_RADIUS_METERS * c).toFloat()
         }
 
