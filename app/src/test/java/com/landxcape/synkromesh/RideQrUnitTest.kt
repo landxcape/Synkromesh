@@ -14,7 +14,8 @@ class RideQrUnitTest {
             channel = 3,
             callsign = "GhostRider",
             ssid = "Synkromesh-9481",
-            password = "securePassword123"
+            password = "securePassword123",
+            packToken = "pack123456"
         )
 
         val uriStr = original.toUriString()
@@ -25,6 +26,8 @@ class RideQrUnitTest {
         assertEquals(original.callsign, parsed.callsign)
         assertEquals(original.ssid, parsed.ssid)
         assertEquals(original.password, parsed.password)
+        assertEquals(original.packToken, parsed.packToken)
+        assertEquals(2, parsed.protocolVersion)
     }
 
     @Test

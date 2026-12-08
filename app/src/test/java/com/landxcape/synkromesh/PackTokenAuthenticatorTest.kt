@@ -46,10 +46,9 @@ class PackTokenAuthenticatorTest {
     }
 
     @Test
-    fun `open mesh mode without token accepts any packet`() {
-        // Open mesh has no expectedToken
+    fun `open mesh mode accepts unsigned packets and rejects private pack packets`() {
         assertTrue(PackTokenAuthenticator.isSignatureValid(null, null, packetData))
         assertTrue(PackTokenAuthenticator.isSignatureValid("", null, packetData))
-        assertTrue(PackTokenAuthenticator.isSignatureValid(null, "some-sig", packetData))
+        assertFalse(PackTokenAuthenticator.isSignatureValid(null, "some-sig", packetData))
     }
 }

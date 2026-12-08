@@ -21,6 +21,7 @@ class PreflightStatusUnitTest {
             hasRecordAudio = true,
             hasBluetoothConnect = true,
             hasBluetoothScan = true,
+            hasBluetoothAdvertise = true,
             hasNearbyWifiDevices = true,
             hasLocation = true,
             hasPostNotifications = true,
@@ -39,6 +40,8 @@ class PreflightStatusUnitTest {
         val status = PreflightStatus(
             hasRecordAudio = false,
             hasBluetoothConnect = true,
+            hasBluetoothScan = true,
+            hasBluetoothAdvertise = true,
             hasNearbyWifiDevices = true,
             hasPostNotifications = true,
             isBluetoothEnabled = true,
@@ -53,6 +56,8 @@ class PreflightStatusUnitTest {
         val status = PreflightStatus(
             hasRecordAudio = true,
             hasBluetoothConnect = true,
+            hasBluetoothScan = true,
+            hasBluetoothAdvertise = true,
             hasNearbyWifiDevices = true,
             hasPostNotifications = true,
             isBluetoothEnabled = false,
