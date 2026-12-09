@@ -23,3 +23,8 @@ val TextMuted = Color(0xFF64748B)
 val TransmitActiveColor = Color(0xFF10B981)
 val ReceiveActiveColor = Color(0xFF06B6D4)
 val IdleColor = Color(0xFF22262E)
+
+// Softened Off-White Action Surface (reduces OLED glare vs #08090A background)
+val ActionOffWhite = Color(0xFFD5DCE4)
+val ActionOffWhitePressed = Color(0xFFBAC3CE)
+val ActionOffWhiteSubtext = Color(0xFF334155)

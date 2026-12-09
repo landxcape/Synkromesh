@@ -85,6 +85,9 @@ import com.landxcape.synkromesh.presentation.intercom.IntercomUiState
 import com.landxcape.synkromesh.presentation.theme.AccentAmber
 import com.landxcape.synkromesh.presentation.theme.AccentCyan
 import com.landxcape.synkromesh.presentation.theme.AccentGreen
+import com.landxcape.synkromesh.presentation.theme.ActionOffWhite
+import com.landxcape.synkromesh.presentation.theme.ActionOffWhitePressed
+import com.landxcape.synkromesh.presentation.theme.ActionOffWhiteSubtext
 import com.landxcape.synkromesh.presentation.theme.BorderFocus
 import com.landxcape.synkromesh.presentation.theme.BorderSubtle
 import com.landxcape.synkromesh.presentation.theme.DarkBackground
@@ -1744,8 +1747,9 @@ private fun PrecisionActionButton(
                 enabled = !isLoading,
                 onClick = onClick
             ),
-        color = TextPrimary,
-        shape = RoundedCornerShape(14.dp)
+        color = if (isPressed && !isLoading) ActionOffWhitePressed else ActionOffWhite,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, TextPrimary.copy(alpha = 0.28f))
     ) {
         Row(
             modifier = Modifier
@@ -1778,27 +1782,27 @@ private fun PrecisionActionButton(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFF475569)
+                    color = ActionOffWhiteSubtext
                 )
             }
 
             Surface(
                 modifier = Modifier.size(36.dp),
                 shape = CircleShape,
-                color = DarkBackground
+                color = DarkSurfaceElevated
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     if (isLoading) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
-                            color = TextPrimary,
+                            color = ActionOffWhite,
                             strokeWidth = 2.5.dp
                         )
                     } else {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowForward,
                             contentDescription = null,
-                            tint = TextPrimary,
+                            tint = ActionOffWhite,
                             modifier = Modifier.size(18.dp)
                         )
                     }
