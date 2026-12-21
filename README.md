@@ -21,9 +21,9 @@ Synkromesh is an offline peer-to-peer audio intercom application for Android. It
                               │                               │
             ┌─────────────────┴───────────────┐  ┌────────────┴─────────────────┐
             │ Helmet Headset / Audio Device   │  │  Google Nearby Connections   │
-            │   • Bluetooth SCO Audio Routing │  │        (P2P_CLUSTER)         │
-            │   • Media Button Handling       │  │              +               │
-            │   • Built-in Mic / Speaker      │  │ UDP Broadcast (Port 50005)   │
+            │   • Bluetooth SCO Audio Routing │  │   (P2P_STAR / P2P_CLUSTER)   │
+            │   • Media Button PTT / Mute     │  │      PacketProtocolV2 v3     │
+            │   • Built-in Mic / Speaker      │  │   (AES-128-GCM per-sender)   │
             └─────────────────────────────────┘  └──────────────────────────────┘
 ```
 
@@ -32,23 +32,23 @@ Synkromesh is an offline peer-to-peer audio intercom application for Android. It
 ## Technical Specifications
 
 - **Audio Pipeline:**
-  - Opus codec (RFC 6716) at 16 kHz / 24 kHz / 48 kHz.
-  - 20ms frame sizes with native Packet Loss Concealment (PLC).
-  - Isolated transmission (Tx) and reception (Rx) threads for full-duplex operation.
-  - Hardware echo cancellation (AEC) and noise suppression (NS) via Android audio effects where available.
-- **Networking:**
-  - P2P discovery and clustering via Google Nearby Connections (`P2P_CLUSTER`).
-  - Local-only Hotspot / Wi-Fi UDP datagram broadcast on port `50005`.
-  - Operates entirely offline without internet, cell towers, or external servers.
+  - Opus codec (RFC 6716) at 48 kHz mono via native JNI bridge (`libsynkromesh_audio.so`).
+  - 20ms frame sizes with sequence-ordered jitter buffer, in-band FEC recovery for single-frame drops, and native Packet Loss Concealment (PLC).
+  - Dedicated real-time threads (`SynkromeshAudioCapture` and `SynkromeshAudioMixer`) for full-duplex operation.
+  - Platform echo cancellation (AEC), noise suppression (NS), and automatic gain control (AGC) via Android `audiofx` where available, plus RMS noise gate with 300ms hangover.
+- **Networking & Security:**
+  - Primary P2P transport via Google Nearby Connections (`P2P_STAR` with Lead hub fan-out for private packs; `P2P_CLUSTER` for open mesh channels).
+  - Packet wire format `PacketProtocolV2` (protocol version `3`) with per-sender HMAC-SHA256 derived AES-128-GCM subkeys, domain-separated BLE/Wi-Fi Direct discovery tags, 128-bit pack tokens, and bounded replay tracking.
+  - Operates offline without internet, cell towers, or external servers. (Legacy SoftAP/UDP port `50005` drivers remain dormant in the repository pending archive/fallback decision.)
 - **Transmission Controls:**
   - Push-to-Talk (PTT): Hold to transmit audio.
   - Toggle: Tap once to open audio uplink, tap again to mute.
   - Continuous (Always-On): Continuous transmission with voice activity detection (VAD).
 - **Bluetooth & Background Service:**
   - Bluetooth SCO (Hands-Free Profile) mic and speaker routing.
-  - Android Foreground Service with `PARTIAL_WAKE_LOCK` and Wi-Fi low-latency lock.
-  - Media button handling via `MediaSessionCompat` to toggle transmission from connected headsets.
-  - Audio focus management with ducking for navigation prompts.
+  - Android Foreground Service with `PARTIAL_WAKE_LOCK`, `WIFI_MODE_FULL_LOW_LATENCY`, and `MulticastLock`.
+  - Media button handling via framework `MediaSession` (PTT press/release in PTT mode, mute toggle otherwise).
+  - Audio focus management with `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` for navigation prompts.
 - **Compatibility & Standards:**
   - Minimum SDK: Android 8.0 (API 26); Target SDK: Android 15 (API 35).
   - 16 KB memory page size alignment (`-Wl,-z,max-page-size=16384`).
