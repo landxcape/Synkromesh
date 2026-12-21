@@ -1,6 +1,7 @@
 package com.landxcape.synkromesh.data.datasource.audio
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -93,7 +94,7 @@ class AudioRouteController @Inject constructor(
                 _volumeMultiplier.value = 1.0f
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                _volumeMultiplier.value = 0.25f
+                _volumeMultiplier.value = 0.5f
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 _volumeMultiplier.value = 0.0f
@@ -118,51 +119,66 @@ class AudioRouteController @Inject constructor(
                     )
                     when (state) {
                         AudioManager.SCO_AUDIO_STATE_CONNECTED -> {
-                            retryCount = 0
-                            retryJob?.cancel()
-                            _routingState.value = AudioRoutingState(
-                                activeTarget = AudioRoutingTarget.BLUETOOTH_SCO_HEADSET,
-                                isScoConnected = true,
-                                connectedDeviceName = "Bluetooth Helmet Headset"
-                            )
+                            synchronized(routeLock) {
+                                retryCount = 0
+                                retryJob?.cancel()
+                                @Suppress("DEPRECATION")
+                                audioManager.isBluetoothScoOn = true
+                                _routingState.value = AudioRoutingState(
+                                    activeTarget = AudioRoutingTarget.BLUETOOTH_SCO_HEADSET,
+                                    isScoConnected = true,
+                                    connectedDeviceName = "Bluetooth Helmet Headset"
+                                )
+                            }
                             diagnostics.info(TAG, "Legacy SCO connected")
                         }
                         AudioManager.SCO_AUDIO_STATE_DISCONNECTED -> {
-                            _routingState.value = AudioRoutingState(
-                                activeTarget = defaultLocalTarget(),
-                                isScoConnected = false,
-                                connectedDeviceName = null
-                            )
-                            if (isScoRequested) {
-                                scheduleLegacyScoRetry()
-                            } else {
-                                applyFallbackRouteIfInSession()
+                            synchronized(routeLock) {
+                                @Suppress("DEPRECATION")
+                                audioManager.isBluetoothScoOn = false
+                                _routingState.value = AudioRoutingState(
+                                    activeTarget = defaultLocalTarget(),
+                                    isScoConnected = false,
+                                    connectedDeviceName = null
+                                )
+                                if (isScoRequested) {
+                                    scheduleLegacyScoRetryLocked()
+                                } else {
+                                    applyFallbackRouteIfInSession()
+                                }
                             }
                         }
                     }
                 }
                 BluetoothDevice.ACTION_ACL_CONNECTED -> {
                     val device = getBluetoothDeviceExtra(intent)
-                    if (isScoRequested && device != null) {
-                        activeLegacyHeadsetAddress = device.address
-                        retryCount = 0
-                        startSco()
+                    val isAudioVideo = runCatching {
+                        device?.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.AUDIO_VIDEO
+                    }.getOrDefault(false)
+                    if (isScoRequested && device != null && isAudioVideo) {
+                        synchronized(routeLock) {
+                            activeLegacyHeadsetAddress = device.address
+                            retryCount = 0
+                            runCatching { startScoInternalLocked(resetRetry = true) }
+                        }
                     }
                 }
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                     val device = getBluetoothDeviceExtra(intent)
-                    val activeAddr = activeLegacyHeadsetAddress
-                    if (activeAddr != null && device?.address != null && device.address != activeAddr) {
-                        return
-                    }
-                    if (_routingState.value.isScoConnected) {
-                        activeLegacyHeadsetAddress = null
-                        _routingState.value = AudioRoutingState(
-                            activeTarget = defaultLocalTarget(),
-                            isScoConnected = false,
-                            connectedDeviceName = null
-                        )
-                        applyFallbackRouteIfInSession()
+                    synchronized(routeLock) {
+                        val activeAddr = activeLegacyHeadsetAddress
+                        if (activeAddr != null && device?.address != null && device.address != activeAddr) {
+                            return
+                        }
+                        if (_routingState.value.isScoConnected) {
+                            activeLegacyHeadsetAddress = null
+                            _routingState.value = AudioRoutingState(
+                                activeTarget = defaultLocalTarget(),
+                                isScoConnected = false,
+                                connectedDeviceName = null
+                            )
+                            applyFallbackRouteIfInSession()
+                        }
                     }
                 }
             }
@@ -225,15 +241,22 @@ class AudioRouteController @Inject constructor(
     @SuppressLint("MissingPermission")
     fun startSco(): Result<Unit> = runCatching {
         synchronized(routeLock) {
-            isScoRequested = true
+            startScoInternalLocked(resetRetry = true)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startScoInternalLocked(resetRetry: Boolean) {
+        isScoRequested = true
+        if (resetRetry) {
             retryCount = 0
-            retryJob?.cancel()
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                startModernSco()
-            } else {
-                startLegacySco()
-            }
+        }
+        retryJob?.cancel()
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            startModernSco()
+        } else {
+            startLegacySco()
         }
     }
 
@@ -255,7 +278,9 @@ class AudioRouteController @Inject constructor(
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                 applySpeakerphoneOrWiredRoute(_isSpeakerphonePreferred.value)
             } else {
-                audioManager.mode = AudioManager.MODE_NORMAL
+                if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                    audioManager.mode = AudioManager.MODE_NORMAL
+                }
                 _routingState.value = AudioRoutingState(
                     activeTarget = AudioRoutingTarget.DEVICE_SPEAKER,
                     isScoConnected = false,
@@ -272,7 +297,7 @@ class AudioRouteController @Inject constructor(
             isScoRequested = false
             if (isInCommunicationSession) {
                 applySpeakerphoneOrWiredRoute(_isSpeakerphonePreferred.value)
-            } else {
+            } else if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
                 audioManager.mode = AudioManager.MODE_NORMAL
             }
             throw IllegalStateException("NO_BLUETOOTH_HEADSET_CONNECTED")
@@ -283,18 +308,23 @@ class AudioRouteController @Inject constructor(
             isScoRequested = false
             if (isInCommunicationSession) {
                 applySpeakerphoneOrWiredRoute(_isSpeakerphonePreferred.value)
-            } else {
+            } else if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
                 audioManager.mode = AudioManager.MODE_NORMAL
             }
             throw IllegalStateException("Failed to route communication audio to Bluetooth device")
         }
 
-        _routingState.value = AudioRoutingState(
-            activeTarget = AudioRoutingTarget.BLUETOOTH_SCO_HEADSET,
-            isScoConnected = true,
-            connectedDeviceName = scoDevice.productName?.toString()?.ifBlank { null } ?: "Bluetooth Helmet Headset"
-        )
-        diagnostics.info(TAG, "Modern SCO routed to ${_routingState.value.connectedDeviceName}")
+        val currentComm = audioManager.communicationDevice
+        val confirmedConnected = currentComm != null && isBluetoothCommDevice(currentComm.type)
+        val deviceName = scoDevice.productName?.toString()?.ifBlank { null } ?: "Bluetooth Helmet Headset"
+        if (confirmedConnected) {
+            _routingState.value = AudioRoutingState(
+                activeTarget = AudioRoutingTarget.BLUETOOTH_SCO_HEADSET,
+                isScoConnected = true,
+                connectedDeviceName = deviceName
+            )
+        }
+        diagnostics.info(TAG, "Modern SCO requested for $deviceName (confirmed=$confirmedConnected)")
     }
 
     @Suppress("DEPRECATION")
@@ -303,17 +333,16 @@ class AudioRouteController @Inject constructor(
         val hasBt = devices.any { isBluetoothCommDevice(it.type) }
         if (!hasBt) {
             isScoRequested = false
-            if (!isInCommunicationSession) {
+            if (!isInCommunicationSession && audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
                 audioManager.mode = AudioManager.MODE_NORMAL
             }
             throw IllegalStateException("NO_BLUETOOTH_HEADSET_CONNECTED")
         }
         audioManager.isSpeakerphoneOn = false
         audioManager.startBluetoothSco()
-        audioManager.isBluetoothScoOn = true
     }
 
-    private fun scheduleLegacyScoRetry() {
+    private fun scheduleLegacyScoRetryLocked() {
         if (retryCount >= RETRY_BACKOFF_MS.size) {
             diagnostics.warn(TAG, "Legacy SCO retry limit reached")
             isScoRequested = false
@@ -325,8 +354,16 @@ class AudioRouteController @Inject constructor(
         retryJob?.cancel()
         retryJob = scope.launch {
             delay(waitMs)
-            if (isScoRequested && !_routingState.value.isScoConnected) {
-                runCatching { startSco().getOrThrow() }
+            synchronized(routeLock) {
+                if (isScoRequested && !_routingState.value.isScoConnected) {
+                    runCatching { startScoInternalLocked(resetRetry = false) }
+                        .onFailure { err ->
+                            diagnostics.warn(TAG, "Legacy SCO retry failed: ${err.message}")
+                            if (isScoRequested) {
+                                scheduleLegacyScoRetryLocked()
+                            }
+                        }
+                }
             }
         }
     }
@@ -376,7 +413,7 @@ class AudioRouteController @Inject constructor(
         _routingState.value = AudioRoutingState(
             activeTarget = AudioRoutingTarget.DEVICE_SPEAKER,
             isScoConnected = false,
-            connectedDeviceName = null
+            connectedDeviceName = if (!speakerphonePreferred && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) "Earpiece" else null
         )
     }
 
@@ -402,7 +439,7 @@ class AudioRouteController @Inject constructor(
             .build()
             .also { focusAttributes = it }
 
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
             .setAudioAttributes(attributes)
             .setAcceptsDelayedFocusGain(true)
             .setOnAudioFocusChangeListener(audioFocusListener)
@@ -450,27 +487,29 @@ class AudioRouteController @Inject constructor(
 
         val commListener = AudioManager.OnCommunicationDeviceChangedListener { device ->
             scope.launch {
-                when {
-                    device != null && isBluetoothCommDevice(device.type) -> {
-                        _routingState.value = AudioRoutingState(
-                            activeTarget = AudioRoutingTarget.BLUETOOTH_SCO_HEADSET,
-                            isScoConnected = true,
-                            connectedDeviceName = device.productName?.toString()?.ifBlank { null } ?: "Bluetooth Helmet Headset"
-                        )
-                    }
-                    device != null && isWiredCommDevice(device.type) -> {
-                        _routingState.value = AudioRoutingState(
-                            activeTarget = AudioRoutingTarget.WIRED_HEADSET,
-                            isScoConnected = false,
-                            connectedDeviceName = device.productName?.toString()?.ifBlank { null } ?: "Wired Headset"
-                        )
-                    }
-                    else -> {
-                        _routingState.value = AudioRoutingState(
-                            activeTarget = defaultLocalTarget(),
-                            isScoConnected = false,
-                            connectedDeviceName = null
-                        )
+                synchronized(routeLock) {
+                    when {
+                        device != null && isBluetoothCommDevice(device.type) -> {
+                            _routingState.value = AudioRoutingState(
+                                activeTarget = AudioRoutingTarget.BLUETOOTH_SCO_HEADSET,
+                                isScoConnected = true,
+                                connectedDeviceName = device.productName?.toString()?.ifBlank { null } ?: "Bluetooth Helmet Headset"
+                            )
+                        }
+                        device != null && isWiredCommDevice(device.type) -> {
+                            _routingState.value = AudioRoutingState(
+                                activeTarget = AudioRoutingTarget.WIRED_HEADSET,
+                                isScoConnected = false,
+                                connectedDeviceName = device.productName?.toString()?.ifBlank { null } ?: "Wired Headset"
+                            )
+                        }
+                        else -> {
+                            _routingState.value = AudioRoutingState(
+                                activeTarget = defaultLocalTarget(),
+                                isScoConnected = false,
+                                connectedDeviceName = null
+                            )
+                        }
                     }
                 }
             }
@@ -481,25 +520,33 @@ class AudioRouteController @Inject constructor(
         val devCallback = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
                 val btAdded = addedDevices.firstOrNull { isBluetoothCommDevice(it.type) }
-                if (btAdded != null && isScoRequested && !_routingState.value.isScoConnected) {
+                if (btAdded != null) {
                     scope.launch {
-                        runCatching { startSco().getOrThrow() }
+                        synchronized(routeLock) {
+                            if (isScoRequested && !_routingState.value.isScoConnected) {
+                                runCatching { startScoInternalLocked(resetRetry = true) }
+                            }
+                        }
                     }
                 }
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
                 val btRemoved = removedDevices.any { isBluetoothCommDevice(it.type) }
-                if (btRemoved && _routingState.value.isScoConnected) {
+                if (btRemoved) {
                     scope.launch {
-                        val stillPresent = audioManager.availableCommunicationDevices.any { isBluetoothCommDevice(it.type) }
-                        if (!stillPresent) {
-                            _routingState.value = AudioRoutingState(
-                                activeTarget = defaultLocalTarget(),
-                                isScoConnected = false,
-                                connectedDeviceName = null
-                            )
-                            applyFallbackRouteIfInSession()
+                        synchronized(routeLock) {
+                            if (_routingState.value.isScoConnected) {
+                                val stillPresent = audioManager.availableCommunicationDevices.any { isBluetoothCommDevice(it.type) }
+                                if (!stillPresent) {
+                                    _routingState.value = AudioRoutingState(
+                                        activeTarget = defaultLocalTarget(),
+                                        isScoConnected = false,
+                                        connectedDeviceName = null
+                                    )
+                                    applyFallbackRouteIfInSession()
+                                }
+                            }
                         }
                     }
                 }

@@ -19,6 +19,10 @@ class AudioPlaybackDriver @Inject constructor(
     private val trackLock = Any()
     private var audioTrack: AudioTrack? = null
     private var pcmGainBuffer = ShortArray(2400)
+    private var consecutiveWriteErrors = 0
+
+    @Volatile
+    var onPlaybackError: ((String) -> Unit)? = null
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -71,6 +75,7 @@ class AudioPlaybackDriver @Inject constructor(
             try {
                 track.play()
                 audioTrack = track
+                consecutiveWriteErrors = 0
                 _isPlaying.value = true
                 speedAdaptiveGainController.start()
             } catch (t: Throwable) {
@@ -102,13 +107,24 @@ class AudioPlaybackDriver @Inject constructor(
             } else {
                 samples
             }
-            return track.write(samplesToWrite, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING)
+            val written = track.write(samplesToWrite, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING)
+            if (written < 0) {
+                consecutiveWriteErrors++
+                if (written == AudioTrack.ERROR_DEAD_OBJECT || consecutiveWriteErrors >= 10) {
+                    _isPlaying.value = false
+                    onPlaybackError?.invoke("Audio playback write failed ($written)")
+                }
+            } else {
+                consecutiveWriteErrors = 0
+            }
+            return written
         }
     }
 
     fun stopPlayback(): Result<Unit> = runCatching {
         synchronized(trackLock) {
             _isPlaying.value = false
+            consecutiveWriteErrors = 0
             speedAdaptiveGainController.stop()
             audioTrack?.let { track ->
                 runCatching {

@@ -19,6 +19,16 @@ class HeadsetMediaButtonManager @Inject constructor(
 
     private var mediaSession: MediaSession? = null
     var onButtonClickListener: (() -> Unit)? = null
+    var onButtonEventListener: ((isDown: Boolean) -> Unit)? = null
+
+    fun dispatchButtonEvent(isDown: Boolean) {
+        val eventListener = onButtonEventListener
+        if (eventListener != null) {
+            eventListener.invoke(isDown)
+        } else if (isDown) {
+            onButtonClickListener?.invoke()
+        }
+    }
 
     fun activateMediaSession() {
         if (mediaSession != null) return
@@ -55,7 +65,9 @@ class HeadsetMediaButtonManager @Inject constructor(
                             KeyEvent.KEYCODE_MEDIA_PLAY,
                             KeyEvent.KEYCODE_MEDIA_PAUSE -> {
                                 if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
-                                    onButtonClickListener?.invoke()
+                                    dispatchButtonEvent(isDown = true)
+                                } else if (keyEvent.action == KeyEvent.ACTION_UP) {
+                                    dispatchButtonEvent(isDown = false)
                                 }
                                 return true
                             }
@@ -65,14 +77,15 @@ class HeadsetMediaButtonManager @Inject constructor(
                 }
 
                 override fun onPlay() {
-                    onButtonClickListener?.invoke()
+                    dispatchButtonEvent(isDown = true)
                 }
 
                 override fun onPause() {
-                    onButtonClickListener?.invoke()
+                    dispatchButtonEvent(isDown = true)
                 }
             })
 
+            // Android dispatches hardware headset media buttons reliably only while STATE_PLAYING.
             val state = PlaybackState.Builder()
                 .setActions(
                     PlaybackState.ACTION_PLAY_PAUSE or

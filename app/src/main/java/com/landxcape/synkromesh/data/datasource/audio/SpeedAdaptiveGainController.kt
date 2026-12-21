@@ -1,17 +1,20 @@
 package com.landxcape.synkromesh.data.datasource.audio
 
+import android.os.SystemClock
 import com.landxcape.synkromesh.domain.repository.AppPreferences
 import com.landxcape.synkromesh.data.datasource.mesh.LocationTelemetryDataSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -27,6 +30,7 @@ class SpeedAdaptiveGainController @Inject constructor(
 ) {
     companion object {
         private const val ALPHA = 0.15f // EMA smoothing factor to suppress GPS jitter
+        private const val STALE_SPEED_RESET_MS = 15_000L
 
         /**
          * Dynamic velocity gain curve:
@@ -54,9 +58,16 @@ class SpeedAdaptiveGainController @Inject constructor(
     }
 
     private val controllerScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val stateLock = Any()
+    private val generation = AtomicLong(0L)
     private var trackingJob: Job? = null
+    private var staleResetJob: Job? = null
 
+    @Volatile
     private var smoothedSpeedKmh = 0f
+
+    @Volatile
+    private var lastFixMonoMs = 0L
 
     private val _gainFlow = MutableStateFlow(1.0f)
     val gainFlow: StateFlow<Float> = _gainFlow.asStateFlow()
@@ -66,36 +77,62 @@ class SpeedAdaptiveGainController @Inject constructor(
         private set
 
     fun start() {
-        if (trackingJob?.isActive == true) return
-        trackingJob = controllerScope.launch {
-            combine(
-                locationDataSource.currentLocation,
-                preferencesDataSource.speedGainEnabledFlow
-            ) { loc, isEnabled ->
-                Pair(loc, isEnabled)
-            }.collect { (loc, isEnabled) ->
-                if (!isActive) return@collect
-                if (!isEnabled) {
-                    currentGain = 1.0f
-                    _gainFlow.value = 1.0f
-                    return@collect
+        synchronized(stateLock) {
+            if (trackingJob?.isActive == true) return
+            val myGen = generation.incrementAndGet()
+            lastFixMonoMs = SystemClock.elapsedRealtime()
+            trackingJob = controllerScope.launch {
+                combine(
+                    locationDataSource.currentLocation,
+                    preferencesDataSource.speedGainEnabledFlow
+                ) { loc, isEnabled ->
+                    Pair(loc, isEnabled)
+                }.collect { (loc, isEnabled) ->
+                    if (!isActive || generation.get() != myGen) return@collect
+                    if (!isEnabled || loc == null) {
+                        smoothedSpeedKmh = 0f
+                        currentGain = 1.0f
+                        _gainFlow.value = 1.0f
+                        return@collect
+                    }
+
+                    lastFixMonoMs = SystemClock.elapsedRealtime()
+                    val rawSpeed = loc.speedKmh.coerceAtLeast(0f)
+                    val nextSmoothed = (ALPHA * rawSpeed) + ((1f - ALPHA) * smoothedSpeedKmh)
+                    smoothedSpeedKmh = nextSmoothed
+
+                    val calculatedGain = calculateSpeedGain(nextSmoothed)
+                    if (generation.get() == myGen) {
+                        currentGain = calculatedGain
+                        _gainFlow.value = calculatedGain
+                    }
                 }
-
-                val rawSpeed = (loc?.speedKmh ?: 0f).coerceAtLeast(0f)
-                smoothedSpeedKmh = (ALPHA * rawSpeed) + ((1f - ALPHA) * smoothedSpeedKmh)
-
-                val calculatedGain = calculateSpeedGain(smoothedSpeedKmh)
-                currentGain = calculatedGain
-                _gainFlow.value = calculatedGain
+            }
+            staleResetJob = controllerScope.launch {
+                while (isActive && generation.get() == myGen) {
+                    delay(5_000L)
+                    if (generation.get() != myGen) break
+                    if (SystemClock.elapsedRealtime() - lastFixMonoMs > STALE_SPEED_RESET_MS && currentGain > 1.0f) {
+                        smoothedSpeedKmh = 0f
+                        currentGain = 1.0f
+                        _gainFlow.value = 1.0f
+                    }
+                }
             }
         }
     }
 
     fun stop() {
-        trackingJob?.cancel()
-        trackingJob = null
-        smoothedSpeedKmh = 0f
-        currentGain = 1.0f
-        _gainFlow.value = 1.0f
+        synchronized(stateLock) {
+            generation.incrementAndGet()
+            trackingJob?.cancel()
+            trackingJob = null
+            staleResetJob?.cancel()
+            staleResetJob = null
+            smoothedSpeedKmh = 0f
+            lastFixMonoMs = 0L
+            currentGain = 1.0f
+            _gainFlow.value = 1.0f
+        }
     }
 }

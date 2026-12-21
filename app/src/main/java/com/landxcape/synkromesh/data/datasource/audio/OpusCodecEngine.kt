@@ -40,11 +40,10 @@ class OpusCodecEngine @Inject constructor() {
         }
     }
 
-    fun setBitrate(bitrateBps: Int) {
+    fun setBitrate(bitrateBps: Int): Boolean {
         synchronized(encodeLock) {
-            if (encoderPtr != 0L) {
-                NativeOpus.nativeSetBitrate(encoderPtr, bitrateBps.coerceIn(6000, 64000))
-            }
+            if (encoderPtr == 0L) return false
+            return NativeOpus.nativeSetBitrate(encoderPtr, bitrateBps.coerceIn(6000, 64000)) == 0
         }
     }
 

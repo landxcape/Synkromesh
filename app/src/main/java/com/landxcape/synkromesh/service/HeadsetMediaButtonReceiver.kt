@@ -23,13 +23,17 @@ class HeadsetMediaButtonReceiver : BroadcastReceiver() {
                 intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
             }
 
-            if (keyEvent?.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+            if (keyEvent != null) {
                 when (keyEvent.keyCode) {
                     KeyEvent.KEYCODE_HEADSETHOOK,
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                     KeyEvent.KEYCODE_MEDIA_PLAY,
                     KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                        headsetMediaButtonManager.onButtonClickListener?.invoke()
+                        if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                            headsetMediaButtonManager.dispatchButtonEvent(isDown = true)
+                        } else if (keyEvent.action == KeyEvent.ACTION_UP) {
+                            headsetMediaButtonManager.dispatchButtonEvent(isDown = false)
+                        }
                     }
                 }
             }

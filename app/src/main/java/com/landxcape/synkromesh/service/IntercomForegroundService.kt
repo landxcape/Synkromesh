@@ -21,6 +21,7 @@ import com.landxcape.synkromesh.data.datasource.audio.AudioToneFeedbackGenerator
 import com.landxcape.synkromesh.data.datasource.audio.FeedbackTone
 import com.landxcape.synkromesh.data.datasource.audio.TacticalVoiceCueEngine
 import com.landxcape.synkromesh.data.session.SessionController
+import com.landxcape.synkromesh.domain.model.IntercomMode
 import com.landxcape.synkromesh.domain.model.SessionPhase
 import com.landxcape.synkromesh.domain.repository.IntercomRepository
 import com.landxcape.synkromesh.domain.repository.MeshNetworkRepository
@@ -36,10 +37,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -83,7 +83,7 @@ class IntercomForegroundService : Service() {
         const val ACTION_STOP = "ACTION_STOP_INTERCOM"
         const val ACTION_STOP_AND_EXIT = "ACTION_STOP_AND_EXIT"
 
-        private val _isLowLatencyModeFlow = MutableStateFlow(true)
+        private val _isLowLatencyModeFlow = MutableStateFlow(false)
         val isLowLatencyModeFlow: StateFlow<Boolean> = _isLowLatencyModeFlow.asStateFlow()
     }
 
@@ -181,11 +181,22 @@ class IntercomForegroundService : Service() {
     }
 
     private fun setupHeadsetButtonInterception() {
-        headsetMediaButtonManager.onButtonClickListener = {
+        headsetMediaButtonManager.onButtonEventListener = { isDown ->
             serviceScope.launch {
-                intercomRepository.toggleMicrophoneMute().onSuccess { isMuted ->
-                    val tone = if (isMuted) FeedbackTone.MIC_MUTED else FeedbackTone.MIC_OPEN
-                    audioToneFeedbackGenerator.playFeedbackTone(tone)
+                val mode = intercomRepository.observeIntercomMode().first()
+                if (mode == IntercomMode.PUSH_TO_TALK) {
+                    if (isDown) {
+                        intercomRepository.handlePttPress(true)
+                        audioToneFeedbackGenerator.playFeedbackTone(FeedbackTone.MIC_OPEN)
+                    } else {
+                        intercomRepository.handlePttPress(false)
+                        audioToneFeedbackGenerator.playFeedbackTone(FeedbackTone.MIC_MUTED)
+                    }
+                } else if (isDown) {
+                    intercomRepository.toggleMicrophoneMute().onSuccess { isMuted ->
+                        val tone = if (isMuted) FeedbackTone.MIC_MUTED else FeedbackTone.MIC_OPEN
+                        audioToneFeedbackGenerator.playFeedbackTone(tone)
+                    }
                 }
             }
         }
@@ -275,17 +286,22 @@ class IntercomForegroundService : Service() {
     private fun acquireWifiLock() {
         if (wifiLock?.isHeld == true) return
         val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val lockType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val isLowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val lockType = if (isLowLatency) {
             WifiManager.WIFI_MODE_FULL_LOW_LATENCY
         } else {
             @Suppress("DEPRECATION")
             WifiManager.WIFI_MODE_FULL_HIGH_PERF
         }
-        wifiLock = wifiManager?.createWifiLock(lockType, "Synkromesh::IntercomWifiLock")?.apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-        _isLowLatencyModeFlow.value = true
+        wifiLock = runCatching {
+            wifiManager?.createWifiLock(lockType, "Synkromesh::IntercomWifiLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.onFailure { err ->
+            diagnostics.warn(TAG, "Failed to acquire Wi-Fi lock: ${err.message}")
+        }.getOrNull()
+        _isLowLatencyModeFlow.value = isLowLatency && wifiLock?.isHeld == true
     }
 
     private fun acquireMulticastLock() {
@@ -295,27 +311,30 @@ class IntercomForegroundService : Service() {
                 setReferenceCounted(false)
                 acquire()
             }
-        } catch (_: Exception) {}
+        } catch (err: Exception) {
+            diagnostics.warn(TAG, "Failed to acquire multicast lock: ${err.message}")
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         peerMonitoringJob?.cancel()
         peerMonitoringJob = null
-        runBlocking {
-            withTimeoutOrNull(2000L) {
-                sessionController.standbySession()
-            }
-        }
         headsetMediaButtonManager.deactivateMediaSession()
-        releaseLocks()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        serviceScope.launch {
+            withContext(NonCancellable) {
+                runCatching { sessionController.standbySession() }
+            }
+            releaseLocks()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
         peerMonitoringJob?.cancel()
         peerMonitoringJob = null
+        headsetMediaButtonManager.onButtonEventListener = null
         headsetMediaButtonManager.onButtonClickListener = null
         headsetMediaButtonManager.deactivateMediaSession()
         releaseLocks()
@@ -325,8 +344,12 @@ class IntercomForegroundService : Service() {
 
     private fun releaseLocks() {
         wakeLock?.let { if (it.isHeld) runCatching { it.release() } }
+        wakeLock = null
         wifiLock?.let { if (it.isHeld) runCatching { it.release() } }
+        wifiLock = null
         multicastLock?.let { if (it.isHeld) runCatching { it.release() } }
+        multicastLock = null
+        _isLowLatencyModeFlow.value = false
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

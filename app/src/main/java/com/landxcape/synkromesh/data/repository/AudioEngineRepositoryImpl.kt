@@ -12,11 +12,11 @@ import com.landxcape.synkromesh.domain.model.TransmissionState
 import com.landxcape.synkromesh.domain.repository.AppPreferences
 import com.landxcape.synkromesh.domain.repository.AudioEngineRepository
 import com.landxcape.synkromesh.domain.repository.IntercomRepository
+import com.landxcape.synkromesh.util.DiagnosticsLogStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,11 +24,9 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -43,10 +41,12 @@ class AudioEngineRepositoryImpl @Inject constructor(
     private val playbackDriver: AudioPlaybackDriver,
     private val codecEngine: OpusCodecEngine,
     private val preferencesDataSource: AppPreferences,
-    private val intercomRepositoryProvider: Provider<IntercomRepository>
+    private val intercomRepositoryProvider: Provider<IntercomRepository>,
+    private val diagnostics: DiagnosticsLogStore
 ) : AudioEngineRepository {
 
     companion object {
+        private const val TAG = "AudioEngine"
         private const val VAD_HANGOVER_MS = 300L
         private const val PREBUFFER_FRAMES = 2
         private const val MAX_PEER_JITTER_FRAMES = 6
@@ -55,10 +55,16 @@ class AudioEngineRepositoryImpl @Inject constructor(
         private const val LOCAL_LOOPBACK_KEY = "__local_loopback__"
     }
 
+    private data class QueuedFrame(
+        val seq: Long,
+        val opusPayload: ByteArray
+    )
+
     private data class PeerBuffer(
-        val queue: ArrayDeque<ShortArray> = ArrayDeque(),
+        val queue: ArrayList<QueuedFrame> = ArrayList(MAX_PEER_JITTER_FRAMES + 1),
         var prebuffering: Boolean = true,
         var consecutivePlc: Int = 0,
+        var expectedNextSeq: Long? = null,
         var lastPacketMonoMs: Long = SystemClock.elapsedRealtime()
     )
 
@@ -67,7 +73,8 @@ class AudioEngineRepositoryImpl @Inject constructor(
     private var processingJob: Job? = null
     private var gatingJob: Job? = null
     private var configJob: Job? = null
-    private var mixerJob: Job? = null
+    @Volatile
+    private var mixerThread: Thread? = null
     private val sequenceCounter = AtomicLong(0)
     private val peerBuffers = ConcurrentHashMap<String, PeerBuffer>()
     private val canTransmit = AtomicBoolean(false)
@@ -102,6 +109,8 @@ class AudioEngineRepositoryImpl @Inject constructor(
                 synchronized(buf) {
                     buf.queue.clear()
                     buf.prebuffering = true
+                    buf.expectedNextSeq = null
+                    buf.consecutivePlc = 0
                 }
             }
         }
@@ -114,6 +123,8 @@ class AudioEngineRepositoryImpl @Inject constructor(
             localDeviceIdCache = preferencesDataSource.getDeviceId()
             val loudspeaker = preferencesDataSource.loudspeakerFlow.first()
             playbackDriver.setSpeakerphone(loudspeaker)
+            captureDriver.onCaptureError = { msg -> diagnostics.warn(TAG, msg) }
+            playbackDriver.onPlaybackError = { msg -> diagnostics.warn(TAG, msg) }
 
             playbackDriver.startPlayback().getOrThrow()
             try {
@@ -158,94 +169,14 @@ class AudioEngineRepositoryImpl @Inject constructor(
                 }
             }
 
-            mixerJob?.cancel()
-            mixerJob = engineScope.launch {
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-                val mixAccumulator = IntArray(OpusCodecEngine.FRAME_SIZE_SAMPLES)
-                val mixedFrame = ShortArray(OpusCodecEngine.FRAME_SIZE_SAMPLES)
-                val activeFrames = ArrayList<ShortArray>(4)
-                var nextTickMs = SystemClock.elapsedRealtime()
-
-                while (isActive && _isEngineActive.value) {
-                    val nowMono = SystemClock.elapsedRealtime()
-                    activeFrames.clear()
-
-                    val iterator = peerBuffers.entries.iterator()
-                    while (iterator.hasNext()) {
-                        val (peerId, buf) = iterator.next()
-                        val frame = synchronized(buf) {
-                            if (nowMono - buf.lastPacketMonoMs > IDLE_PEER_EVICT_MS && buf.queue.isEmpty()) {
-                                null to true
-                            } else if (buf.prebuffering) {
-                                if (buf.queue.size >= PREBUFFER_FRAMES) {
-                                    buf.prebuffering = false
-                                    buf.consecutivePlc = 0
-                                    buf.queue.removeFirst() to false
-                                } else {
-                                    null to false
-                                }
-                            } else if (buf.queue.isNotEmpty()) {
-                                buf.consecutivePlc = 0
-                                buf.queue.removeFirst() to false
-                            } else if (peerId != LOCAL_LOOPBACK_KEY && buf.consecutivePlc < MAX_CONSECUTIVE_PLC) {
-                                buf.consecutivePlc++
-                                codecEngine.decode(peerId, null, useFec = false) to false
-                            } else {
-                                buf.prebuffering = true
-                                null to false
-                            }
-                        }
-                        if (frame.second) {
-                            iterator.remove()
-                            codecEngine.removeDecoder(peerId)
-                        } else if (frame.first != null) {
-                            activeFrames.add(frame.first!!)
-                        }
-                    }
-
-                    when (activeFrames.size) {
-                        0 -> Unit
-                        1 -> playbackDriver.writePcm(activeFrames[0])
-                        else -> {
-                            mixAccumulator.fill(0)
-                            for (frame in activeFrames) {
-                                val len = minOf(frame.size, mixAccumulator.size)
-                                for (i in 0 until len) {
-                                    mixAccumulator[i] += frame[i].toInt()
-                                }
-                            }
-                            val headroomScale = 1.0f / sqrt(activeFrames.size.toFloat())
-                            for (i in mixedFrame.indices) {
-                                mixedFrame[i] = (mixAccumulator[i] * headroomScale)
-                                    .toInt()
-                                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                                    .toShort()
-                            }
-                            playbackDriver.writePcm(mixedFrame)
-                        }
-                    }
-
-                    nextTickMs += OpusCodecEngine.FRAME_SIZE_MS
-                    val afterWork = SystemClock.elapsedRealtime()
-                    if (afterWork - nextTickMs > 100L) {
-                        nextTickMs = afterWork
-                    }
-                    val sleepMs = nextTickMs - afterWork
-                    if (sleepMs > 0L) {
-                        delay(sleepMs)
-                    }
-                }
-            }
+            startMixerThread()
 
             processingJob?.cancel()
             processingJob = engineScope.launch {
                 captureDriver.pcmFrameFlow.collect { pcmSamples ->
                     if (_isLoopbackActive.value && !isSessionActiveFlag.get()) {
                         val opusBytes = codecEngine.encode(pcmSamples) ?: return@collect
-                        val decodedSamples = codecEngine.decode(LOCAL_LOOPBACK_KEY, opusBytes, useFec = false)
-                        if (decodedSamples != null) {
-                            enqueuePeerFrame(LOCAL_LOOPBACK_KEY, decodedSamples)
-                        }
+                        enqueuePeerFrame(LOCAL_LOOPBACK_KEY, sequenceCounter.incrementAndGet(), opusBytes)
                         return@collect
                     }
 
@@ -254,7 +185,7 @@ class AudioEngineRepositoryImpl @Inject constructor(
                     }
 
                     if (activeMode == IntercomMode.ALWAYS_ON) {
-                        val now = System.currentTimeMillis()
+                        val now = SystemClock.elapsedRealtime()
                         val level = captureDriver.audioLevelFlow.value.normalizedLevel
                         if (level >= vadThreshold) {
                             lastVoiceActivityMs = now
@@ -278,14 +209,146 @@ class AudioEngineRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun enqueuePeerFrame(senderId: String, samples: ShortArray) {
+    private fun startMixerThread() {
+        mixerThread?.interrupt()
+        val worker = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            val mixAccumulator = IntArray(OpusCodecEngine.FRAME_SIZE_SAMPLES)
+            val mixedFrame = ShortArray(OpusCodecEngine.FRAME_SIZE_SAMPLES)
+            val activeFrames = ArrayList<ShortArray>(4)
+            var nextTickMs = SystemClock.elapsedRealtime()
+
+            while (_isEngineActive.value && !Thread.currentThread().isInterrupted) {
+                val nowMono = SystemClock.elapsedRealtime()
+                activeFrames.clear()
+
+                val iterator = peerBuffers.entries.iterator()
+                while (iterator.hasNext()) {
+                    val (peerId, buf) = iterator.next()
+                    var evict = false
+                    var payloadToDecode: ByteArray? = null
+                    var useFec = false
+                    var usePlc = false
+
+                    synchronized(buf) {
+                        if (nowMono - buf.lastPacketMonoMs > IDLE_PEER_EVICT_MS && buf.queue.isEmpty()) {
+                            evict = true
+                        } else if (buf.prebuffering) {
+                            if (buf.queue.size >= PREBUFFER_FRAMES) {
+                                buf.prebuffering = false
+                                buf.consecutivePlc = 0
+                                val head = buf.queue.removeAt(0)
+                                payloadToDecode = head.opusPayload
+                                buf.expectedNextSeq = head.seq + 1L
+                            }
+                        } else if (buf.queue.isNotEmpty()) {
+                            val head = buf.queue[0]
+                            val expected = buf.expectedNextSeq
+                            if (expected != null && head.seq == expected + 1L && peerId != LOCAL_LOOPBACK_KEY) {
+                                // Single lost frame right before head: recover it using Opus in-band FEC.
+                                payloadToDecode = head.opusPayload
+                                useFec = true
+                                buf.expectedNextSeq = head.seq
+                                buf.consecutivePlc = 0
+                            } else {
+                                buf.queue.removeAt(0)
+                                payloadToDecode = head.opusPayload
+                                buf.expectedNextSeq = head.seq + 1L
+                                buf.consecutivePlc = 0
+                            }
+                        } else if (peerId != LOCAL_LOOPBACK_KEY && buf.consecutivePlc < MAX_CONSECUTIVE_PLC) {
+                            buf.consecutivePlc++
+                            usePlc = true
+                        } else {
+                            buf.prebuffering = true
+                            buf.expectedNextSeq = null
+                        }
+                    }
+
+                    if (evict) {
+                        iterator.remove()
+                        codecEngine.removeDecoder(peerId)
+                    } else if (payloadToDecode != null) {
+                        codecEngine.decode(peerId, payloadToDecode, useFec = useFec)?.let {
+                            activeFrames.add(it)
+                        }
+                    } else if (usePlc) {
+                        codecEngine.decode(peerId, null, useFec = false)?.let {
+                            activeFrames.add(it)
+                        }
+                    }
+                }
+
+                when (activeFrames.size) {
+                    0 -> Unit
+                    1 -> playbackDriver.writePcm(activeFrames[0])
+                    else -> {
+                        mixAccumulator.fill(0)
+                        for (frame in activeFrames) {
+                            val len = minOf(frame.size, mixAccumulator.size)
+                            for (i in 0 until len) {
+                                mixAccumulator[i] += frame[i].toInt()
+                            }
+                        }
+                        val headroomScale = 1.0f / sqrt(activeFrames.size.toFloat())
+                        for (i in mixedFrame.indices) {
+                            mixedFrame[i] = (mixAccumulator[i] * headroomScale)
+                                .toInt()
+                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                .toShort()
+                        }
+                        playbackDriver.writePcm(mixedFrame)
+                    }
+                }
+
+                nextTickMs += OpusCodecEngine.FRAME_SIZE_MS
+                val afterWork = SystemClock.elapsedRealtime()
+                if (afterWork - nextTickMs > 100L) {
+                    nextTickMs = afterWork
+                }
+                val sleepMs = nextTickMs - afterWork
+                if (sleepMs > 0L) {
+                    try {
+                        Thread.sleep(sleepMs)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+        }, "SynkromeshAudioMixer").apply {
+            isDaemon = true
+        }
+        mixerThread = worker
+        worker.start()
+    }
+
+    private fun enqueuePeerFrame(senderId: String, seq: Long, opusPayload: ByteArray) {
         val buf = peerBuffers.computeIfAbsent(senderId) { PeerBuffer() }
         synchronized(buf) {
-            buf.lastPacketMonoMs = SystemClock.elapsedRealtime()
-            while (buf.queue.size >= MAX_PEER_JITTER_FRAMES) {
-                buf.queue.removeFirst()
+            if (senderId != LOCAL_LOOPBACK_KEY && mutedPeerIds.contains(senderId)) {
+                return
             }
-            buf.queue.addLast(samples)
+            val expected = buf.expectedNextSeq
+            if (expected != null && seq < expected) {
+                // Late frame already played/concealed
+                return
+            }
+            if (buf.queue.any { it.seq == seq }) {
+                // Duplicate frame
+                return
+            }
+            buf.lastPacketMonoMs = SystemClock.elapsedRealtime()
+            val frame = QueuedFrame(seq = seq, opusPayload = opusPayload)
+            val insertIdx = buf.queue.indexOfFirst { it.seq > seq }
+            if (insertIdx == -1) {
+                buf.queue.add(frame)
+            } else {
+                buf.queue.add(insertIdx, frame)
+            }
+            while (buf.queue.size > MAX_PEER_JITTER_FRAMES) {
+                val dropped = buf.queue.removeAt(0)
+                buf.expectedNextSeq = dropped.seq + 1L
+            }
         }
     }
 
@@ -297,12 +360,15 @@ class AudioEngineRepositoryImpl @Inject constructor(
         _isEngineActive.value = false
         _isLoopbackActive.value = false
         canTransmit.set(false)
+        captureDriver.onCaptureError = null
+        playbackDriver.onPlaybackError = null
         gatingJob?.cancel()
         gatingJob = null
         configJob?.cancel()
         configJob = null
-        mixerJob?.cancel()
-        mixerJob = null
+        mixerThread?.interrupt()
+        mixerThread?.join(500L)
+        mixerThread = null
         processingJob?.cancel()
         processingJob = null
         peerBuffers.clear()
@@ -358,9 +424,6 @@ class AudioEngineRepositoryImpl @Inject constructor(
         if (mutedPeerIds.contains(packet.senderId)) {
             return@runCatching
         }
-        val decodedSamples = codecEngine.decode(packet.senderId, packet.payload, useFec = false)
-        if (decodedSamples != null) {
-            enqueuePeerFrame(packet.senderId, decodedSamples)
-        }
+        enqueuePeerFrame(packet.senderId, packet.sequenceNumber, packet.payload)
     }
 }

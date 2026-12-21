@@ -9,19 +9,14 @@ import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
 import com.landxcape.synkromesh.domain.model.AudioLevel
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.log10
@@ -32,13 +27,17 @@ import kotlin.math.sqrt
 @Singleton
 class AudioCaptureDriver @Inject constructor() {
 
-    private val captureScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var captureJob: Job? = null
+    private val captureLock = Any()
+    @Volatile
+    private var captureThread: Thread? = null
     private var audioRecord: AudioRecord? = null
 
     private var noiseSuppressor: NoiseSuppressor? = null
     private var automaticGainControl: AutomaticGainControl? = null
     private var echoCanceler: AcousticEchoCanceler? = null
+
+    @Volatile
+    var onCaptureError: ((String) -> Unit)? = null
 
     private val _pcmFrameFlow = MutableSharedFlow<ShortArray>(extraBufferCapacity = 8)
     val pcmFrameFlow: SharedFlow<ShortArray> = _pcmFrameFlow.asSharedFlow()
@@ -51,124 +50,137 @@ class AudioCaptureDriver @Inject constructor() {
 
     @SuppressLint("MissingPermission")
     fun startCapture(): Result<Unit> = runCatching {
-        if (_isCapturing.value) return@runCatching
+        synchronized(captureLock) {
+            if (_isCapturing.value) return@runCatching
 
-        val minBufferSize = AudioRecord.getMinBufferSize(
-            OpusCodecEngine.SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBufferSize <= 0) {
-            error("AudioRecord minBufferSize invalid: $minBufferSize")
-        }
-        val bufferSize = max(minBufferSize, OpusCodecEngine.FRAME_SIZE_SAMPLES * 2 * 4)
-
-        val audioFormat = AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(OpusCodecEngine.SAMPLE_RATE)
-            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-            .build()
-
-        val record = AudioRecord.Builder()
-            .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-            .setAudioFormat(audioFormat)
-            .setBufferSizeInBytes(bufferSize)
-            .build()
-
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            error("AudioRecord failed to initialize")
-        }
-
-        val sessionId = record.audioSessionId
-        try {
-            if (NoiseSuppressor.isAvailable()) {
-                noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+            val minBufferSize = AudioRecord.getMinBufferSize(
+                OpusCodecEngine.SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBufferSize <= 0) {
+                error("AudioRecord minBufferSize invalid: $minBufferSize")
             }
-        } catch (_: Exception) {}
+            val bufferSize = max(minBufferSize, OpusCodecEngine.FRAME_SIZE_SAMPLES * 2 * 4)
 
-        try {
-            if (AutomaticGainControl.isAvailable()) {
-                automaticGainControl = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+            val audioFormat = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(OpusCodecEngine.SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+
+            val record = AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(bufferSize)
+                .build()
+
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                record.release()
+                error("AudioRecord failed to initialize")
             }
-        } catch (_: Exception) {}
 
-        try {
-            if (AcousticEchoCanceler.isAvailable()) {
-                echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+            val sessionId = record.audioSessionId
+            try {
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                }
+            } catch (_: Exception) {}
+
+            try {
+                if (AutomaticGainControl.isAvailable()) {
+                    automaticGainControl = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                }
+            } catch (_: Exception) {}
+
+            try {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+                }
+            } catch (_: Exception) {}
+
+            try {
+                record.startRecording()
+            } catch (t: Throwable) {
+                releaseEffectsLocked()
+                runCatching { record.release() }
+                throw t
             }
-        } catch (_: Exception) {}
+            audioRecord = record
+            _isCapturing.value = true
 
-        try {
-            record.startRecording()
-        } catch (t: Throwable) {
-            releaseEffects()
-            runCatching { record.release() }
-            throw t
-        }
-        audioRecord = record
-        _isCapturing.value = true
-
-        captureJob = captureScope.launch {
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-            val sampleBuffer = ShortArray(OpusCodecEngine.FRAME_SIZE_SAMPLES)
-            var consecutiveErrors = 0
-            while (isActive && _isCapturing.value) {
+            val worker = Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                val sampleBuffer = ShortArray(OpusCodecEngine.FRAME_SIZE_SAMPLES)
+                var consecutiveErrors = 0
                 var samplesRead = 0
-                while (samplesRead < OpusCodecEngine.FRAME_SIZE_SAMPLES && isActive && _isCapturing.value) {
-                    val read = record.read(
-                        sampleBuffer,
-                        samplesRead,
-                        OpusCodecEngine.FRAME_SIZE_SAMPLES - samplesRead
-                    )
+                while (_isCapturing.value && !Thread.currentThread().isInterrupted) {
+                    val remaining = OpusCodecEngine.FRAME_SIZE_SAMPLES - samplesRead
+                    val read = record.read(sampleBuffer, samplesRead, remaining)
                     if (read > 0) {
                         samplesRead += read
                         consecutiveErrors = 0
+                        if (samplesRead == OpusCodecEngine.FRAME_SIZE_SAMPLES) {
+                            val frameCopy = sampleBuffer.copyOf()
+                            samplesRead = 0
+                            _audioLevelFlow.value = computeAudioLevel(frameCopy)
+                            _pcmFrameFlow.tryEmit(frameCopy)
+                        }
                     } else {
                         consecutiveErrors++
-                        break
+                        if (consecutiveErrors >= 5) {
+                            val stillExpected = _isCapturing.value
+                            _isCapturing.value = false
+                            if (stillExpected) {
+                                onCaptureError?.invoke("Audio capture read failed ($read)")
+                            }
+                            break
+                        }
+                        runCatching { Thread.sleep(10L) }
                     }
                 }
-
-                if (consecutiveErrors >= 5) {
-                    _isCapturing.value = false
-                    break
-                }
-
-                if (samplesRead == OpusCodecEngine.FRAME_SIZE_SAMPLES) {
-                    val frameCopy = sampleBuffer.copyOf()
-                    val level = computeAudioLevel(frameCopy)
-                    _audioLevelFlow.value = level
-                    _pcmFrameFlow.tryEmit(frameCopy)
-                }
+            }, "SynkromeshAudioCapture").apply {
+                isDaemon = true
             }
+            captureThread = worker
+            worker.start()
         }
     }
 
-    suspend fun stopCapture(): Result<Unit> = runCatching {
-        _isCapturing.value = false
-        val job = captureJob
-        captureJob = null
-        job?.cancel()
-        if (job != null) {
-            withTimeoutOrNull(400L) { job.join() }
-        }
+    suspend fun stopCapture(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val threadToJoin: Thread?
+            val recordToStop: AudioRecord?
+            synchronized(captureLock) {
+                _isCapturing.value = false
+                threadToJoin = captureThread
+                captureThread = null
+                recordToStop = audioRecord
+                audioRecord = null
+            }
 
-        releaseEffects()
-
-        audioRecord?.run {
-            runCatching {
-                if (recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    stop()
+            // Stop AudioRecord first to unblock any blocking read() on a disconnecting BT SCO link.
+            recordToStop?.let { record ->
+                runCatching {
+                    if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        record.stop()
+                    }
                 }
             }
-            runCatching { release() }
+            threadToJoin?.interrupt()
+            threadToJoin?.join(1200L)
+
+            synchronized(captureLock) {
+                releaseEffectsLocked()
+            }
+            recordToStop?.let { record ->
+                runCatching { record.release() }
+            }
+            _audioLevelFlow.value = AudioLevel()
         }
-        audioRecord = null
-        _audioLevelFlow.value = AudioLevel()
     }
 
-    private fun releaseEffects() {
+    private fun releaseEffectsLocked() {
         runCatching { noiseSuppressor?.release() }
         noiseSuppressor = null
         runCatching { automaticGainControl?.release() }
