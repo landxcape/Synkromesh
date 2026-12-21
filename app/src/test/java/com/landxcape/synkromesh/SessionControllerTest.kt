@@ -216,10 +216,12 @@ class SessionControllerTest {
 
         assertFalse(controller.engageSession())
         assertTrue(controller.sessionPhase.value is SessionPhase.Failed)
+        assertTrue(controller.lastError.value is SessionError.TransportFailed)
         assertFalse(audio.started)
         assertEquals(1, audio.stopCalls)
         assertFalse(intercomRepo.observeIsSessionActive().valueOrFalse())
-        assertEquals(0, svc.starts)
+        assertEquals(1, svc.starts)
+        assertEquals(1, svc.stops)
     }
 
     @Test
@@ -233,7 +235,7 @@ class SessionControllerTest {
             ssid = "LeadSoftAp",
             password = "softap-pass",
             packToken = "secret123456",
-            protocolVersion = 2
+            protocolVersion = com.landxcape.synkromesh.data.datasource.mesh.protocol.PacketProtocolV2.PROTOCOL_VERSION.toInt()
         )
         assertTrue(controller.applyScannedQr(RideQrData.QrParseResult.Valid(qr)))
         assertEquals(0, mesh.hotspotConnectCalls)

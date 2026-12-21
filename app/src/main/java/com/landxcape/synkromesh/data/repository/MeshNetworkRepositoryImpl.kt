@@ -27,6 +27,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -43,6 +45,7 @@ class MeshNetworkRepositoryImpl @Inject constructor(
 ) : MeshNetworkRepository {
 
     private val meshScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val sessionMutex = Mutex()
     private var audioBridgeJob: Job? = null
     private var heartbeatJob: Job? = null
     private var reconnectMonitorJob: Job? = null
@@ -111,7 +114,8 @@ class MeshNetworkRepositoryImpl @Inject constructor(
         callsign: String,
         channel: Int,
         transportMode: TransportMode
-    ): Result<Unit> = runCatching {
+    ): Result<Unit> = sessionMutex.withLock {
+        runCatching {
         stopActiveJobsOnly()
         _activeTransportMode.value = transportMode
         val deviceId = preferencesDataSource.getDeviceId()
@@ -212,6 +216,7 @@ class MeshNetworkRepositoryImpl @Inject constructor(
             }
         }
     }
+    }
 
     private fun stopActiveJobsOnly() {
         reconnectMonitorJob?.cancel()
@@ -222,14 +227,20 @@ class MeshNetworkRepositoryImpl @Inject constructor(
         heartbeatJob = null
     }
 
-    override suspend fun stopMeshSession(): Result<Unit> = runCatching {
-        stopActiveJobsOnly()
-        locationDataSource.stopLocationUpdates()
-        val nearbyResult = runCatching { nearbyDriver.stop().getOrThrow() }
-        udpDriver.setBroadcastTarget(null)
-        val udpResult = runCatching { udpDriver.stopSocket().getOrThrow() }
-        nearbyResult.getOrThrow()
-        udpResult.getOrThrow()
+    override suspend fun stopMeshSession(): Result<Unit> = sessionMutex.withLock {
+        runCatching {
+            stopActiveJobsOnly()
+            locationDataSource.stopLocationUpdates()
+            val nearbyResult = runCatching { nearbyDriver.stop().getOrThrow() }
+            udpDriver.setBroadcastTarget(null)
+            val udpResult = runCatching { udpDriver.stopSocket().getOrThrow() }
+            if (_activeTransportMode.value == TransportMode.HOTSPOT_UDP) {
+                runCatching { wifiHotspotClientDriver.disconnect() }
+                runCatching { hotspotDriver.stopLocalHotspot() }
+            }
+            nearbyResult.getOrThrow()
+            udpResult.getOrThrow()
+        }
     }
 
     override suspend fun connectToLeadHotspot(ssid: String, password: String): Result<Unit> {

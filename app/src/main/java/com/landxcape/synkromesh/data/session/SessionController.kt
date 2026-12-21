@@ -1,5 +1,6 @@
 package com.landxcape.synkromesh.data.session
 
+import com.landxcape.synkromesh.BuildConfig
 import com.landxcape.synkromesh.data.datasource.audio.FeedbackTone
 import com.landxcape.synkromesh.data.datasource.mesh.TransportEvent
 import com.landxcape.synkromesh.domain.model.GroupingMode
@@ -30,7 +31,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.security.SecureRandom
-import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -82,7 +82,7 @@ class SessionController @Inject constructor(
                     is TransportEvent.ProtocolVersionMismatch -> {
                         val err = SessionError.ProtocolVersionMismatch(
                             remoteVersion = event.remoteVersion,
-                            detail = "Peer ${event.senderId} is on protocol v${event.remoteVersion}; update both phones to v0.2.0."
+                            detail = "Peer ${event.senderId} is on protocol v${event.remoteVersion}; update both phones to v${BuildConfig.VERSION_NAME}."
                         )
                         _lastError.value = err
                     }
@@ -135,7 +135,7 @@ class SessionController @Inject constructor(
                 is RideQrData.QrParseResult.VersionMismatch -> {
                     _lastError.value = SessionError.ProtocolVersionMismatch(
                         remoteVersion = parseResult.foundVersion,
-                        detail = "Incompatible QR (v${parseResult.foundVersion}). Update both phones to v0.2.0."
+                        detail = "Incompatible QR (v${parseResult.foundVersion}). Update both phones to v${BuildConfig.VERSION_NAME}."
                     )
                     false
                 }
@@ -193,23 +193,40 @@ class SessionController @Inject constructor(
         val sessionId = random.nextInt()
 
         try {
+            serviceController.startIntercomService()
+        } catch (t: Throwable) {
+            diagnostics.error(TAG, "Failed to start foreground service", t)
+            val sessionErr = SessionError.TransportFailed("Unable to start background service: ${t.message}")
+            _lastError.value = sessionErr
+            _sessionPhase.value = SessionPhase.Failed(sessionErr)
+            return@withLock false
+        }
+
+        var audioStarted = false
+        try {
             intercomRepository.startIntercomSession().getOrThrow()
             audioEngineRepository.startAudioEngine().getOrThrow()
+            audioStarted = true
             meshNetworkRepository.startMeshSession(callsign, channel, transportMode).getOrThrow()
         } catch (t: Throwable) {
             diagnostics.error(TAG, "engageSession failed; rolling back", t)
             withContext(NonCancellable) {
                 runCatching { meshNetworkRepository.stopMeshSession() }
                 runCatching { audioEngineRepository.stopAudioEngine() }
+                runCatching { bluetoothScoRepository.stopBluetoothSco() }
                 runCatching { intercomRepository.stopIntercomSession() }
+                serviceController.stopIntercomService()
             }
-            val sessionErr = SessionError.AudioEngineFailed(t.message ?: "Startup failure")
+            val sessionErr = if (audioStarted) {
+                SessionError.TransportFailed(t.message ?: "Mesh startup failure")
+            } else {
+                SessionError.AudioEngineFailed(t.message ?: "Audio startup failure")
+            }
             _lastError.value = sessionErr
             _sessionPhase.value = SessionPhase.Failed(sessionErr)
             return@withLock false
         }
 
-        serviceController.startIntercomService()
         val talkMode = intercomRepository.observeIntercomMode().first()
         if (talkMode == IntercomMode.ALWAYS_ON) {
             tonePlayer.playFeedbackTone(FeedbackTone.MIC_OPEN)
@@ -259,7 +276,9 @@ class SessionController @Inject constructor(
                         _sessionPhase.value = currentPhase.copy(channel = coerced, callsign = callsign)
                     }
                     .onFailure { err ->
-                        _lastError.value = SessionError.TransportFailed("Channel switch failed: ${err.message}")
+                        val sessionErr = SessionError.TransportFailed("Channel switch failed: ${err.message}")
+                        _lastError.value = sessionErr
+                        _sessionPhase.value = SessionPhase.Failed(sessionErr)
                     }
             }
         }
@@ -276,7 +295,9 @@ class SessionController @Inject constructor(
     }
 
     private fun generatePackToken(): String {
-        return UUID.randomUUID().toString().replace("-", "").take(12)
+        val bytes = ByteArray(16)
+        random.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
     }
 
     private fun GroupingMode.toTransportMode(): TransportMode = when (this) {

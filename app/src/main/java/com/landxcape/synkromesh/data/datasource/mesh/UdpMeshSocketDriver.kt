@@ -157,6 +157,7 @@ class UdpMeshSocketDriver @Inject constructor(
 
     fun startSocket(network: Network? = null): Result<Unit> = runCatching {
         if (_isSocketActive.value) return@runCatching
+        derivedEncryptionKey = activePackToken?.takeIf { it.isNotBlank() }?.let { PayloadCipher.deriveKey(it) }
 
         val socket = DatagramSocket(null).apply {
             reuseAddress = true

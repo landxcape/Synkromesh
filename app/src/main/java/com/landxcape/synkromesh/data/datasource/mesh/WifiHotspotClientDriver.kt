@@ -127,6 +127,10 @@ class WifiHotspotClientDriver @Inject constructor(
 
                 override fun onLost(network: Network) {
                     super.onLost(network)
+                    val current = _hotspotNetwork.value
+                    if (current != null && current != network) {
+                        return
+                    }
                     _hotspotNetwork.value = null
                     _subnetBroadcastIp.value = null
                     _isConnected.value = false
@@ -221,6 +225,7 @@ class WifiHotspotClientDriver @Inject constructor(
         isSessionBound = false
         targetSsid = null
         targetPassword = null
+        reconnectAttempts = 0
         reconnectJob?.cancel()
         reconnectJob = null
         unregisterCallbackSilently()

@@ -8,6 +8,7 @@ import android.location.LocationManager
 import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,22 +51,32 @@ class LocationTelemetryDataSource @Inject constructor(
     private val _currentLocation = MutableStateFlow<RiderLocation?>(null)
     val currentLocation: StateFlow<RiderLocation?> = _currentLocation.asStateFlow()
 
+    private val stateLock = Any()
+
     @Volatile
     private var isListening = false
 
     @Volatile
-    private var lastGpsFixTimeMs = 0L
+    private var lastGpsFixMonoMs = 0L
+
+    @Volatile
+    private var lastValidBearingDeg = 0f
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            val nowMs = System.currentTimeMillis()
+            val nowMono = SystemClock.elapsedRealtime()
             if (location.provider == LocationManager.GPS_PROVIDER) {
-                lastGpsFixTimeMs = nowMs
-            } else if (location.provider == LocationManager.NETWORK_PROVIDER && nowMs - lastGpsFixTimeMs < 10_000L) {
+                lastGpsFixMonoMs = nowMono
+            } else if (location.provider == LocationManager.NETWORK_PROVIDER && lastGpsFixMonoMs > 0L && nowMono - lastGpsFixMonoMs < 10_000L) {
                 return
             }
             val speedKmh = if (location.hasSpeed()) (location.speed * 3.6f) else 0f
-            val bearing = if (location.hasBearing()) location.bearing else 0f
+            val bearing = if (location.hasBearing()) {
+                lastValidBearingDeg = location.bearing
+                location.bearing
+            } else {
+                lastValidBearingDeg
+            }
             _currentLocation.value = RiderLocation(
                 latitude = location.latitude,
                 longitude = location.longitude,
@@ -84,9 +95,9 @@ class LocationTelemetryDataSource @Inject constructor(
     }
 
     @SuppressLint("MissingPermission")
-    fun startLocationUpdates() {
-        if (isListening) return
-        val lm = locationManager ?: return
+    fun startLocationUpdates() = synchronized(stateLock) {
+        if (isListening) return@synchronized
+        val lm = locationManager ?: return@synchronized
 
         val lastGps = runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
         val lastNetwork = runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
@@ -95,14 +106,19 @@ class LocationTelemetryDataSource @Inject constructor(
             lastGps != null -> lastGps
             else -> lastNetwork
         }
-        if (bestLast != null) {
+        val nowWall = System.currentTimeMillis()
+        if (bestLast != null && (nowWall - bestLast.time) in 0L..MAX_LAST_KNOWN_AGE_MS) {
+            if (bestLast.hasBearing()) {
+                lastValidBearingDeg = bestLast.bearing
+            }
             _currentLocation.value = RiderLocation(
                 latitude = bestLast.latitude,
                 longitude = bestLast.longitude,
                 altitude = bestLast.altitude,
                 speedKmh = if (bestLast.hasSpeed()) bestLast.speed * 3.6f else 0f,
-                bearingDegrees = if (bestLast.hasBearing()) bestLast.bearing else 0f,
-                batteryPercent = getBatteryPercentage()
+                bearingDegrees = lastValidBearingDeg,
+                batteryPercent = getBatteryPercentage(),
+                timestampMs = bestLast.time
             )
         }
 
@@ -135,16 +151,19 @@ class LocationTelemetryDataSource @Inject constructor(
         isListening = registeredAny
     }
 
-    fun stopLocationUpdates() {
-        if (!isListening) return
+    fun stopLocationUpdates() = synchronized(stateLock) {
+        if (!isListening) return@synchronized
         try {
             locationManager?.removeUpdates(locationListener)
         } catch (_: SecurityException) {}
         isListening = false
+        lastGpsFixMonoMs = 0L
+        _currentLocation.value = null
     }
 
     companion object {
         private const val EARTH_RADIUS_METERS = 6371000.0
+        private const val MAX_LAST_KNOWN_AGE_MS = 30_000L
 
         /**
          * Calculates the great-circle distance between two GPS points using the Haversine formula.

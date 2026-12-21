@@ -31,6 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +44,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
@@ -64,6 +66,7 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
         private const val RTT_PING_INTERVAL_MS = 3000L
         private const val RTT_PING_TTL_MS = 15_000L
         private const val SPEAKING_HOLD_MS = 450L
+        private const val PEER_STALE_TIMEOUT_MS = 12_000L
         private val BACKOFF_STEPS_MS = longArrayOf(1000L, 2000L, 4000L, 8000L, 15000L)
 
         internal fun isDirectNeighborBindingPacket(
@@ -116,8 +119,13 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val payloadDispatcher = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SynkromeshNearbyRx").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val payloadScope = CoroutineScope(payloadDispatcher + SupervisorJob())
     private val lifecycleMutex = Mutex()
     private val batchLock = Any()
+    private val audioDispatchLock = Any()
 
     private val _meshState = MutableStateFlow(MeshState.DISCONNECTED)
     override val meshState: StateFlow<MeshState> = _meshState.asStateFlow()
@@ -228,12 +236,14 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
             val deviceId = connectedEndpoints.remove(endpointId)
             endpointCallsigns.remove(endpointId)
             if (currentConfig?.mode == TransportMode.NEARBY_STAR_FOLLOWER) {
-                connectedEndpoints.clear()
-                deviceToEndpoint.clear()
-                _peersMap.clear()
-                lastAudioRxMono.clear()
-                peerSessionIds.clear()
-                replayTracker.clear()
+                if (connectedEndpoints.isEmpty()) {
+                    connectedEndpoints.clear()
+                    deviceToEndpoint.clear()
+                    _peersMap.clear()
+                    lastAudioRxMono.clear()
+                    peerSessionIds.clear()
+                    replayTracker.clear()
+                }
             } else if (deviceId != null && deviceToEndpoint[deviceId] == endpointId) {
                 deviceToEndpoint.remove(deviceId)
                 _peersMap.remove(deviceId)
@@ -302,6 +312,7 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
 
         override fun onEndpointLost(endpointId: String) {
             discoveredEndpoints.remove(endpointId)
+            pendingEndpoints.remove(endpointId)
             endpointRetryCounts.remove(endpointId)
         }
     }
@@ -346,7 +357,9 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             if (payload.type != Payload.Type.BYTES) return
             val bytes = payload.asBytes() ?: return
-            handleIncomingBytes(endpointId, bytes)
+            payloadScope.launch {
+                handleIncomingBytes(endpointId, bytes)
+            }
         }
 
         override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {}
@@ -376,9 +389,7 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
                 PayloadCipher.deriveOpenChannelKeyV2(config.channel)
             }
             activeServiceId = if (isStarPrivate && !token.isNullOrBlank()) {
-                val shortHash = PayloadCipher.derivePackKeyV2(token)
-                    .take(6)
-                    .joinToString("") { "%02x".format(it) }
+                val shortHash = PayloadCipher.deriveServiceTagV2(token)
                 "$SERVICE_PREFIX.pack.$shortHash"
             } else {
                 "$SERVICE_PREFIX.open.ch${config.channel}"
@@ -408,6 +419,7 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
                 .addOnFailureListener { err ->
                     diagnostics.error(TAG, "startAdvertising failed: ${err.message}", err)
                     _eventsFlow.tryEmit(TransportEvent.TransportFailure("Nearby advertising failed: ${err.message}"))
+                    scheduleReconnect()
                 }
         }
 
@@ -419,6 +431,7 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
                 .addOnFailureListener { err ->
                     diagnostics.error(TAG, "startDiscovery failed: ${err.message}", err)
                     _eventsFlow.tryEmit(TransportEvent.TransportFailure("Nearby discovery failed: ${err.message}"))
+                    scheduleReconnect()
                 }
         }
     }
@@ -433,13 +446,15 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
             delay(delayMs)
             if (!isRunning || connectedEndpoints.isNotEmpty()) return@launch
             diagnostics.info(TAG, "Attempting Nearby reconnect (attempt=$reconnectAttempt)")
+            pendingEndpoints.clear()
+            endpointRetryCounts.clear()
             if (cfg.mode == TransportMode.NEARBY_CLUSTER || cfg.mode == TransportMode.NEARBY_STAR_FOLLOWER) {
                 runCatching { client.stopDiscovery() }
             }
             if (cfg.mode == TransportMode.NEARBY_CLUSTER || cfg.mode == TransportMode.NEARBY_STAR_LEAD) {
                 runCatching { client.stopAdvertising() }
             }
-            delay(150L)
+            delay(200L)
             if (isRunning && connectedEndpoints.isEmpty()) {
                 startRadioEndpoints(cfg)
             }
@@ -498,12 +513,25 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
 
     private fun refreshSpeakingIdleFlags() {
         val nowMono = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
         var changed = false
-        for ((deviceId, peer) in _peersMap) {
+        val iterator = _peersMap.entries.iterator()
+        while (iterator.hasNext()) {
+            val (deviceId, peer) = iterator.next()
+            if (nowWall - peer.lastSeenTimestampMs > PEER_STALE_TIMEOUT_MS) {
+                iterator.remove()
+                lastAudioRxMono.remove(deviceId)
+                peerSessionIds.remove(deviceId)
+                replayTracker.evictSender(deviceId)
+                changed = true
+                continue
+            }
             if (peer.isTransmitting) {
                 val lastRx = lastAudioRxMono[deviceId] ?: 0L
                 if (nowMono - lastRx > SPEAKING_HOLD_MS) {
-                    _peersMap[deviceId] = peer.copy(isTransmitting = false)
+                    _peersMap.computeIfPresent(deviceId) { _, current ->
+                        current.copy(isTransmitting = false)
+                    }
                     changed = true
                 }
             }
@@ -514,9 +542,9 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
     }
 
     override fun sendAudioFrame(packet: AudioPacket) {
-        if (!isRunning || connectedEndpoints.isEmpty()) return
         val batchToSend: List<ByteArray>?
         synchronized(batchLock) {
+            if (!isRunning || connectedEndpoints.isEmpty()) return
             outgoingBatch.add(packet.payload)
             if (outgoingBatch.size >= AUDIO_BATCH_MAX_FRAMES) {
                 batchToSend = outgoingBatch.toList()
@@ -540,7 +568,7 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
 
     private fun flushAudioBatch() {
         val batchToSend = synchronized(batchLock) {
-            if (outgoingBatch.isEmpty()) return
+            if (!isRunning || outgoingBatch.isEmpty()) return
             val copy = outgoingBatch.toList()
             outgoingBatch.clear()
             copy
@@ -549,25 +577,27 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
     }
 
     private fun dispatchAudioBatch(frames: List<ByteArray>) {
-        val cfg = currentConfig ?: return
-        val key = activeKey ?: return
-        if (!isRunning || connectedEndpoints.isEmpty()) return
+        synchronized(audioDispatchLock) {
+            val cfg = currentConfig ?: return
+            val key = activeKey ?: return
+            if (!isRunning || connectedEndpoints.isEmpty()) return
 
-        val isPrivate = cfg.mode == TransportMode.NEARBY_STAR_LEAD ||
-                cfg.mode == TransportMode.NEARBY_STAR_FOLLOWER
-        val ttl = if (cfg.mode == TransportMode.NEARBY_STAR_FOLLOWER) 2 else 1
+            val isPrivate = cfg.mode == TransportMode.NEARBY_STAR_LEAD ||
+                    cfg.mode == TransportMode.NEARBY_STAR_FOLLOWER
+            val ttl = if (cfg.mode == TransportMode.NEARBY_STAR_FOLLOWER) 2 else 1
 
-        val bytes = PacketProtocolV2.encode(
-            type = PacketProtocolV2.TYPE_AUDIO_BATCH,
-            ttl = ttl,
-            isPrivatePack = isPrivate,
-            sessionId = activeSessionId,
-            seq = audioSeq.incrementAndGet(),
-            senderId = cfg.deviceId,
-            key = key,
-            body = PacketProtocolV2.PacketBody.AudioBatch(frames)
-        )
-        sendBytesToAllConnected(bytes)
+            val bytes = PacketProtocolV2.encode(
+                type = PacketProtocolV2.TYPE_AUDIO_BATCH,
+                ttl = ttl,
+                isPrivatePack = isPrivate,
+                sessionId = activeSessionId,
+                seq = audioSeq.incrementAndGet(),
+                senderId = cfg.deviceId,
+                key = key,
+                body = PacketProtocolV2.PacketBody.AudioBatch(frames)
+            )
+            sendBytesToAllConnected(bytes)
+        }
     }
 
     override fun sendTelemetry(
@@ -632,12 +662,18 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
             )
         )
         client.sendPayload(endpointId, Payload.fromBytes(bytes))
+            .addOnFailureListener { err ->
+                diagnostics.warn(TAG, "sendHello failed to $endpointId: ${err.message}")
+            }
     }
 
     private fun sendBytesToAllConnected(bytes: ByteArray) {
         val targets = connectedEndpoints.keys.toList()
         if (targets.isEmpty()) return
         client.sendPayload(targets, Payload.fromBytes(bytes))
+            .addOnFailureListener { err ->
+                diagnostics.warn(TAG, "sendPayload broadcast failed (${targets.size} targets): ${err.message}")
+            }
     }
 
     private fun handleIncomingBytes(sourceEndpointId: String, rawBytes: ByteArray) {
@@ -706,37 +742,40 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
                         for ((idx, frame) in body.frames.withIndex()) {
                             _incomingAudioFlow.tryEmit(
                                 AudioPacket(
-                                    sequenceNumber = (header.seq shl 2) + idx,
+                                    sequenceNumber = (header.seq * AUDIO_BATCH_MAX_FRAMES) + idx,
                                     senderId = senderId,
                                     timestampMs = nowMs,
                                     payload = frame
                                 )
                             )
                         }
-                        val existing = _peersMap[senderId] ?: MeshPeer(
-                            id = senderId,
-                            callsign = if (hopCount == 1) {
-                                endpointCallsigns[sourceEndpointId] ?: "Rider $senderId"
-                            } else {
-                                "Rider $senderId"
-                            }
-                        )
-                        _peersMap[senderId] = existing.copy(
-                            isTransmitting = true,
-                            hopCount = hopCount,
-                            lastSeenTimestampMs = nowMs
-                        )
+                        _peersMap.compute(senderId) { _, existing ->
+                            (existing ?: MeshPeer(
+                                id = senderId,
+                                callsign = if (hopCount == 1) {
+                                    endpointCallsigns[sourceEndpointId] ?: "Rider $senderId"
+                                } else {
+                                    "Rider $senderId"
+                                }
+                            )).copy(
+                                isTransmitting = true,
+                                hopCount = hopCount,
+                                lastSeenTimestampMs = nowMs
+                            )
+                        }
                         updatePeersList()
                     }
 
                     is PacketProtocolV2.PacketBody.Hello -> {
                         if (body.channel != cfg.channel && cfg.mode == TransportMode.NEARBY_CLUSTER) return
-                        val existing = _peersMap[senderId]
-                        _peersMap[senderId] = (existing ?: MeshPeer(id = senderId, callsign = body.callsign)).copy(
-                            callsign = body.callsign,
-                            hopCount = hopCount,
-                            lastSeenTimestampMs = System.currentTimeMillis()
-                        )
+                        val nowMs = System.currentTimeMillis()
+                        _peersMap.compute(senderId) { _, existing ->
+                            (existing ?: MeshPeer(id = senderId, callsign = body.callsign)).copy(
+                                callsign = body.callsign,
+                                hopCount = hopCount,
+                                lastSeenTimestampMs = nowMs
+                            )
+                        }
                         updatePeersList()
                     }
 
@@ -766,22 +805,24 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
                         )
                         val nowMono = SystemClock.elapsedRealtime()
                         val stillSpeaking = (nowMono - (lastAudioRxMono[senderId] ?: 0L)) <= SPEAKING_HOLD_MS
-                        val existing = _peersMap[senderId]
-                        _peersMap[senderId] = (existing ?: MeshPeer(id = senderId, callsign = body.callsign)).copy(
-                            callsign = body.callsign,
-                            isTransmitting = stillSpeaking,
-                            latitude = if (hasPeerGps) body.lat else existing?.latitude,
-                            longitude = if (hasPeerGps) body.lon else existing?.longitude,
-                            altitudeMeters = if (hasPeerGps) body.alt else existing?.altitudeMeters,
-                            speedKmh = if (hasPeerGps) body.speedKmh else existing?.speedKmh,
-                            bearingDegrees = if (hasPeerGps) body.bearingDeg else existing?.bearingDegrees,
-                            batteryPercent = body.batteryPercent,
-                            estimatedDistanceMeters = dist ?: existing?.estimatedDistanceMeters,
-                            relativeBearingDegrees = relBearing ?: existing?.relativeBearingDegrees,
-                            packetLossPercent = lossPct,
-                            hopCount = hopCount,
-                            lastSeenTimestampMs = System.currentTimeMillis()
-                        )
+                        val nowMs = System.currentTimeMillis()
+                        _peersMap.compute(senderId) { _, existing ->
+                            (existing ?: MeshPeer(id = senderId, callsign = body.callsign)).copy(
+                                callsign = body.callsign,
+                                isTransmitting = stillSpeaking,
+                                latitude = if (hasPeerGps) body.lat else existing?.latitude,
+                                longitude = if (hasPeerGps) body.lon else existing?.longitude,
+                                altitudeMeters = if (hasPeerGps) body.alt else existing?.altitudeMeters,
+                                speedKmh = if (hasPeerGps) body.speedKmh else existing?.speedKmh,
+                                bearingDegrees = if (hasPeerGps) body.bearingDeg else existing?.bearingDegrees,
+                                batteryPercent = body.batteryPercent,
+                                estimatedDistanceMeters = dist ?: existing?.estimatedDistanceMeters,
+                                relativeBearingDegrees = relBearing ?: existing?.relativeBearingDegrees,
+                                packetLossPercent = lossPct,
+                                hopCount = hopCount,
+                                lastSeenTimestampMs = nowMs
+                            )
+                        }
                         updatePeersList()
                     }
 
@@ -812,12 +853,16 @@ class NearbyMeshDiscoveryDriver @Inject constructor(
                             echoMonoMs = body.echoMonoMs,
                             nowMonoMs = SystemClock.elapsedRealtime()
                         ) ?: return
-                        val existing = _peersMap[senderId] ?: return
-                        _peersMap[senderId] = existing.copy(
-                            rttMs = rtt,
-                            lastSeenTimestampMs = System.currentTimeMillis()
-                        )
-                        updatePeersList()
+                        val nowMs = System.currentTimeMillis()
+                        val updated = _peersMap.computeIfPresent(senderId) { _, existing ->
+                            existing.copy(
+                                rttMs = rtt,
+                                lastSeenTimestampMs = nowMs
+                            )
+                        }
+                        if (updated != null) {
+                            updatePeersList()
+                        }
                     }
                 }
             }
