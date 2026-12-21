@@ -241,7 +241,7 @@ class IntercomViewModel @Inject constructor(
                 isLocalUser = peer.isLocal,
                 isTransmitting = peer.isTransmitting,
                 signalStrengthDbm = peer.signalDbm,
-                latencyMs = peer.rttMs?.toLong() ?: 15L,
+                latencyMs = peer.rttMs?.toLong() ?: -1L,
                 estimatedDistanceMeters = peer.estimatedDistanceMeters,
                 relativePosition = relLabel,
                 relativeBearingDegrees = peer.relativeBearingDegrees,
@@ -383,11 +383,7 @@ class IntercomViewModel @Inject constructor(
         val parsed = RideQrData.parseUri(rawUri)
         val ok = sessionController.applyScannedQr(parsed)
         if (ok && parsed is RideQrData.QrParseResult.Valid) {
-            _localErrorFlow.value = if (!parsed.data.packToken.isNullOrBlank()) {
-                "Paired with ${parsed.data.callsign} on Channel ${parsed.data.channel}"
-            } else {
-                "Matched Open Channel ${parsed.data.channel}"
-            }
+            _localErrorFlow.value = null
         }
     }
 
@@ -418,7 +414,11 @@ class IntercomViewModel @Inject constructor(
         if (updateDownloadJob?.isActive == true) return
         updateDownloadJob = viewModelScope.launch {
             _updateStatus.value = UpdateStatus.Downloading(0)
-            appUpdateManager.downloadUpdate(info.downloadUrl) { progress ->
+            appUpdateManager.downloadUpdate(
+                downloadUrl = info.downloadUrl,
+                expectedAssetName = info.assetName,
+                checksumsUrl = info.checksumsUrl
+            ) { progress ->
                 _updateStatus.value = UpdateStatus.Downloading(progress)
             }.onSuccess { apkFile ->
                 _updateStatus.value = UpdateStatus.ReadyToInstall(apkFile, info)

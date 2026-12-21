@@ -209,6 +209,10 @@ fun LiveCockpitPage(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         onEvent(IntercomUiEvent.ToggleSpeakerphoneClicked)
                     },
+                    onToggleSco = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onEvent(IntercomUiEvent.ToggleBluetoothScoClicked)
+                    },
                     onStandby = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         onEvent(IntercomUiEvent.ReturnToStaging)
@@ -337,7 +341,8 @@ private fun CockpitStatusStrip(
 
             // Center: Live Latency HUD & Power State
             if (remoteRiders.isNotEmpty()) {
-                val minRtt = remoteRiders.map { it.latencyMs }.minOrNull() ?: 15L
+                val validRtts = remoteRiders.map { it.latencyMs }.filter { it >= 0L }
+                val rttLabel = validRtts.minOrNull()?.let { "${it}ms" } ?: "—"
                 val maxLoss = remoteRiders.map { it.packetLossPercent }.maxOrNull() ?: 0f
                 Surface(
                     color = DarkSurfaceElevated,
@@ -345,7 +350,7 @@ private fun CockpitStatusStrip(
                     border = BorderStroke(1.dp, if (maxLoss > 10f) AccentAmber.copy(alpha = 0.5f) else BorderSubtle)
                 ) {
                     Text(
-                        text = "${minRtt}ms • ${maxLoss.toInt()}%" + if (!isLowLatencyPower) " • ECO" else "",
+                        text = "$rttLabel • ${maxLoss.toInt()}%" + if (!isLowLatencyPower) " • ECO" else "",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -435,6 +440,8 @@ private fun SpeakerStateBanner(
     val activeSpeaker = riders.firstOrNull { it.isTransmitting && !it.isLocalUser }
 
     val (statusText, statusDotColor) = when {
+        activeSpeaker != null && isMuted -> "${activeSpeaker.callsign.uppercase()} • MIC MUTED" to AccentCyan
+        activeSpeaker != null && transmissionState == TransmissionState.TRANSMITTING -> "DUPLEX // ${activeSpeaker.callsign.uppercase()}" to AccentCyan
         isMuted -> "MIC MUTED" to AccentRed
         transmissionState == TransmissionState.TRANSMITTING -> "HOT MIC // TRANSMITTING" to AccentGreen
         activeSpeaker != null -> "${activeSpeaker.callsign.uppercase()} // TRANSMITTING" to AccentCyan
@@ -533,7 +540,7 @@ private fun VoiceReticleInstrument(
             )
 
             // Dynamic Audio Wave Ring
-            if (isTransmitting) {
+            if (isTransmitting && !isMuted) {
                 val waveRadius = radius - 30.dp.toPx() + (micAudioLevel * 20.dp.toPx())
                 drawCircle(
                     color = AccentGreen.copy(alpha = 0.2f),
@@ -1054,7 +1061,7 @@ private fun TacticalQuickSettingsSheet(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "DSP: WEBRTC AEC + NS + AGC // OPUS 48kHz",
+                text = "DSP: PLATFORM AEC + NS + AGC // OPUS 48kHz",
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.sp,
                 color = TextMuted
@@ -1235,6 +1242,7 @@ private fun CockpitControlKeys(
     isScoConnected: Boolean,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
+    onToggleSco: () -> Unit,
     onStandby: () -> Unit
 ) {
     Row(
@@ -1256,7 +1264,7 @@ private fun CockpitControlKeys(
             title = if (isScoConnected) "HEADSET" else if (isSpeakerphoneOn) "SPEAKER" else "EARPIECE",
             indicatorColor = if (isScoConnected) AccentGreen else AccentCyan,
             icon = if (isScoConnected) Icons.Default.Headset else Icons.Default.Speaker,
-            onClick = onToggleSpeaker,
+            onClick = if (isScoConnected) onToggleSco else onToggleSpeaker,
             modifier = Modifier.weight(1f)
         )
 
@@ -1539,7 +1547,8 @@ private fun CockpitRadarOverlay(
                                     color = TextPrimary
                                 )
                                 val hopStr = if (rider.hopCount > 1) " • ${rider.hopCount} HOPS" else " • 1 HOP"
-                                val diagStr = if (!rider.isLocalUser) " • ${rider.latencyMs}ms • LOSS ${rider.packetLossPercent.toInt()}%$hopStr" else ""
+                                val rttStr = if (rider.latencyMs >= 0L) "${rider.latencyMs}ms" else "—"
+                                val diagStr = if (!rider.isLocalUser) " • $rttStr • LOSS ${rider.packetLossPercent.toInt()}%$hopStr" else ""
                                 Text(
                                     text = "RANGE: ${rider.formattedDistance} ${rider.relativePosition ?: ""}$diagStr",
                                     fontFamily = FontFamily.Monospace,

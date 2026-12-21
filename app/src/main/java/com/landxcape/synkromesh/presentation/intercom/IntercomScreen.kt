@@ -94,14 +94,25 @@ fun IntercomRoute(
     viewModel: IntercomViewModel = hiltViewModel()
 ) {
     val context = LocalContext.current
+    val view = androidx.compose.ui.platform.LocalView.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    androidx.compose.runtime.DisposableEffect(view, uiState.cockpitPhase) {
+        val keepAwake = uiState.cockpitPhase == CockpitPhase.COCKPIT
+        view.keepScreenOn = keepAwake
+        onDispose {
+            if (keepAwake) {
+                view.keepScreenOn = false
+            }
+        }
+    }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.onEvent(IntercomUiEvent.RefreshPreflightAndDevices)
     }
 
-    LaunchedEffect(uiState.errorMessage) {
+    LaunchedEffect(uiState.errorMessage, uiState.isSettingsOpen, uiState.isPermissionSheetVisible) {
         if (uiState.isSettingsOpen || uiState.isPermissionSheetVisible) {
             return@LaunchedEffect
         }

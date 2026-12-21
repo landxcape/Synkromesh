@@ -6,7 +6,7 @@ data class Rider(
     val isLocalUser: Boolean = false,
     val isTransmitting: Boolean = false,
     val signalStrengthDbm: Int = -60,
-    val latencyMs: Long = 18L,
+    val latencyMs: Long = -1L,
     val estimatedDistanceMeters: Float? = null,
     val relativePosition: String? = null,
     val relativeBearingDegrees: Float? = null,
@@ -34,7 +34,7 @@ data class Rider(
         get() = if (altitudeMeters != null) "${altitudeMeters.toInt()}m" else "—"
 
     val formattedBattery: String
-        get() = if (batteryPercent != null) "$batteryPercent%" else "100%"
+        get() = if (batteryPercent != null) "$batteryPercent%" else "—"
 
     val bearingArrow: String
         get() = when (relativeBearingDegrees) {

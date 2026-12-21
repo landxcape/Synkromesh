@@ -109,7 +109,11 @@ fun TacticalOsmMapView(
 
     DisposableEffect(Unit) {
         onDispose {
+            mapViewRef?.onPause()
             mapViewRef?.onDetach()
+            mapViewRef = null
+            pinCache.values.forEach { it.bitmap?.recycle() }
+            pinCache.clear()
         }
     }
 
@@ -131,19 +135,29 @@ fun TacticalOsmMapView(
                     ))
                     overlayManager.tilesOverlay.setColorFilter(ColorMatrixColorFilter(darkMatrix))
 
+                    addMapListener(object : org.osmdroid.events.MapListener {
+                        override fun onScroll(event: org.osmdroid.events.ScrollEvent?): Boolean {
+                            if (event != null && (event.x != 0 || event.y != 0)) {
+                                autoFollow = false
+                            }
+                            return false
+                        }
+
+                        override fun onZoom(event: org.osmdroid.events.ZoomEvent?): Boolean = false
+                    })
+
                     controller.setZoom(initialZoom)
                     controller.setCenter(currentCenter)
                     mapViewRef = this
                 }
             },
             update = { mapView ->
-                mapViewRef = mapView
-
-                val myPos = if (localRider?.latitude != null && localRider.longitude != null) {
-                    GeoPoint(localRider.latitude, localRider.longitude)
+                val hasLocalGps = localRider?.latitude != null && localRider.longitude != null
+                val myPos = if (hasLocalGps) {
+                    GeoPoint(localRider!!.latitude!!, localRider.longitude!!)
                 } else currentCenter
 
-                if (autoFollow) {
+                if (autoFollow && (hasLocalGps || firstGpsRider != null)) {
                     val prev = lastAnimatedPos
                     if (prev == null || kotlin.math.abs(prev.latitude - myPos.latitude) > 1e-6 || kotlin.math.abs(prev.longitude - myPos.longitude) > 1e-6) {
                         mapView.controller.animateTo(myPos)
@@ -159,31 +173,38 @@ fun TacticalOsmMapView(
                 // Clear previous transient markers & polylines
                 mapView.overlays.removeAll { it is Marker || it is Polyline }
 
-                // 1. Local Rider Marker (Pulsing Cyan Reticle)
-                val localMarker = Marker(mapView).apply {
-                    position = myPos
-                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                    icon = getCachedRiderPin(isLocal = true, label = localRider?.callsign ?: "You")
-                    rotation = localRider?.relativeBearingDegrees ?: 0f
-                    title = "${localRider?.callsign ?: "Rider"} (You)"
+                // 1. Local Rider Marker (only when a real GPS fix exists)
+                if (hasLocalGps) {
+                    val localMarker = Marker(mapView).apply {
+                        position = myPos
+                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                        icon = getCachedRiderPin(isLocal = true, label = localRider?.callsign ?: "You")
+                        rotation = localRider?.relativeBearingDegrees ?: 0f
+                        title = "${localRider?.callsign ?: "Rider"} (You)"
+                    }
+                    mapView.overlays.add(localMarker)
                 }
-                mapView.overlays.add(localMarker)
 
                 // 2. Remote Peer Markers & Vector Link Lines
-                riders.filter { !it.isLocalUser && it.latitude != null && it.longitude != null }.forEach { peer ->
-                    val peerPos = GeoPoint(peer.latitude!!, peer.longitude!!)
+                riders.forEach { peer ->
+                    val peerLat = peer.latitude
+                    val peerLon = peer.longitude
+                    if (peer.isLocalUser || peerLat == null || peerLon == null) return@forEach
+                    val peerPos = GeoPoint(peerLat, peerLon)
 
-                    // Convoy Topology Vector Polyline
-                    val line = Polyline(mapView).apply {
-                        setPoints(listOf(myPos, peerPos))
-                        outlinePaint.strokeWidth = if (peer.hopCount > 1) 4f else 5f
-                        outlinePaint.color = if (peer.hopCount > 1) {
-                            android.graphics.Color.argb(160, 255, 179, 0) // Amber for relay
-                        } else {
-                            android.graphics.Color.argb(190, 0, 242, 255) // Cyan for 1-hop
+                    // Convoy Topology Vector Polyline (only when local GPS anchor exists)
+                    if (hasLocalGps) {
+                        val line = Polyline(mapView).apply {
+                            setPoints(listOf(myPos, peerPos))
+                            outlinePaint.strokeWidth = if (peer.hopCount > 1) 4f else 5f
+                            outlinePaint.color = if (peer.hopCount > 1) {
+                                android.graphics.Color.argb(160, 255, 179, 0) // Amber for relay
+                            } else {
+                                android.graphics.Color.argb(190, 0, 242, 255) // Cyan for 1-hop
+                            }
                         }
+                        mapView.overlays.add(line)
                     }
-                    mapView.overlays.add(line)
 
                     // Peer Marker Pin
                     val peerMarker = Marker(mapView).apply {
@@ -290,7 +311,7 @@ fun TacticalOsmMapView(
                 border = BorderStroke(1.dp, BorderSubtle)
             ) {
                 Text(
-                    text = "OSM TACTICAL // OFFLINE CACHE ACTIVE",
+                    text = "© OpenStreetMap • LIVE + CACHE",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,

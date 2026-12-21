@@ -118,7 +118,7 @@ fun RideStagingPage(
 
     // Map GroupingMode to Page Index: 0 -> AUDIO, 1 -> OPEN_MESH, 2 -> LEAD, 3 -> JOIN
     val initialPage = when (uiState.groupingMode) {
-        GroupingMode.OPEN_MESH -> 0
+        GroupingMode.OPEN_MESH -> 1
         GroupingMode.LEAD -> 2
         GroupingMode.JOIN -> 3
     }
@@ -282,6 +282,15 @@ fun RideStagingPage(
                     isLoading = uiState.isSessionEngaging,
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        val targetMode = when (pagerState.targetPage) {
+                            1 -> GroupingMode.OPEN_MESH
+                            2 -> GroupingMode.LEAD
+                            3 -> GroupingMode.JOIN
+                            else -> uiState.groupingMode
+                        }
+                        if (targetMode != uiState.groupingMode) {
+                            onEvent(IntercomUiEvent.SelectGroupingMode(targetMode))
+                        }
                         onEvent(IntercomUiEvent.EngageIntercom)
                     }
                 )
@@ -375,7 +384,7 @@ private fun TechnicalHeaderBar(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "SYNKMESH",
+                    text = "SYNKROMESH",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -1121,7 +1130,7 @@ private fun LeadPackContent(
             channel = channel,
             callsign = callsign,
             packToken = packToken,
-            protocolVersion = 2,
+            protocolVersion = com.landxcape.synkromesh.data.datasource.mesh.protocol.PacketProtocolV2.PROTOCOL_VERSION.toInt(),
             appVersion = BuildConfig.VERSION_NAME
         )
     }
@@ -1236,7 +1245,7 @@ private fun LeadPackContent(
                     color = TextMuted
                 )
                 Text(
-                    text = "$riderCount RIDERS JOINED",
+                    text = "$riderCount ${if (riderCount == 1) "RIDER" else "RIDERS"} JOINED",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
