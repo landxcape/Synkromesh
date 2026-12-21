@@ -4,18 +4,24 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * High-performance hardware-accelerated AES-128-GCM payload encryption for real-time UDP audio.
- * Eliminates passive eavesdropping on private packs while preserving 100% lossless audio fidelity.
+ * High-performance hardware-accelerated AES-128-GCM payload encryption for real-time audio.
+ * Eliminates passive eavesdropping on private packs while preserving lossless audio fidelity.
  */
 object PayloadCipher {
 
     private const val CIPHER_TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val HMAC_ALGORITHM = "HmacSHA256"
     private const val GCM_TAG_LENGTH_BITS = 128
     private const val AES_KEY_SIZE_BYTES = 16 // 128-bit AES for sub-millisecond mobile latency
+
+    private val cipherThreadLocal = object : ThreadLocal<Cipher>() {
+        override fun initialValue(): Cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
+    }
 
     fun derivePackKeyV2(packToken: String): ByteArray {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -27,6 +33,29 @@ object PayloadCipher {
         val digest = MessageDigest.getInstance("SHA-256")
         val hash = digest.digest("Synkromesh-v2-open:ch$channel".toByteArray(Charsets.UTF_8))
         return hash.copyOf(AES_KEY_SIZE_BYTES)
+    }
+
+    /**
+     * Domain-separated discovery tag derived from [packToken] so BLE/Wi-Fi Direct
+     * service IDs never leak bytes of the AES encryption key.
+     */
+    fun deriveServiceTagV2(packToken: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val hash = digest.digest("Synkromesh-v2-service-tag:$packToken".toByteArray(Charsets.UTF_8))
+        return hash.take(6).joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Derives a per-sender 128-bit AES subkey using HMAC-SHA256(baseKey, senderId).
+     * Prevents cross-sender AES-GCM nonce collisions even if two peers share a 32-bit sessionId
+     * and start at the same sequence number.
+     */
+    fun deriveSenderKeyV2(baseKey: ByteArray, senderId: String): ByteArray {
+        val mac = Mac.getInstance(HMAC_ALGORITHM)
+        mac.init(SecretKeySpec(baseKey, HMAC_ALGORITHM))
+        mac.update("Synkromesh-sender-v3:".toByteArray(Charsets.UTF_8))
+        val digest = mac.doFinal(senderId.toByteArray(Charsets.UTF_8))
+        return digest.copyOf(AES_KEY_SIZE_BYTES)
     }
 
     fun buildNonceV2(sessionId: Int, type: Byte, seq: Long): ByteArray {
@@ -52,7 +81,7 @@ object PayloadCipher {
         aad: ByteArray,
         plaintext: ByteArray
     ): ByteArray {
-        val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
+        val cipher = cipherThreadLocal.get() ?: Cipher.getInstance(CIPHER_TRANSFORMATION)
         val keySpec = SecretKeySpec(key, "AES")
         val gcmSpec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, nonce)
         cipher.init(Cipher.ENCRYPT_MODE, keySpec, gcmSpec)
@@ -70,7 +99,7 @@ object PayloadCipher {
     ): ByteArray? {
         if (ciphertext.size < 16) return null
         return try {
-            val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
+            val cipher = cipherThreadLocal.get() ?: Cipher.getInstance(CIPHER_TRANSFORMATION)
             val keySpec = SecretKeySpec(key, "AES")
             val gcmSpec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, nonce)
             cipher.init(Cipher.DECRYPT_MODE, keySpec, gcmSpec)
@@ -84,7 +113,7 @@ object PayloadCipher {
     }
 
     /**
-     * Derives a deterministic 128-bit AES key from [packToken] using SHA-256 HKDF.
+     * Derives a deterministic 128-bit AES key from [packToken] using domain-separated SHA-256.
      */
     fun deriveKey(packToken: String): ByteArray {
         val digest = MessageDigest.getInstance("SHA-256")

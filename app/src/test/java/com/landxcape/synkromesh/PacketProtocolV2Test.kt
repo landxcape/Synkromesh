@@ -124,15 +124,15 @@ class PacketProtocolV2Test {
             key = key,
             body = PacketProtocolV2.PacketBody.RttPing(1, 50L)
         )
-        val v1Raw = raw.copyOf().apply { this[2] = 1 }
-        val res1 = PacketProtocolV2.decode(v1Raw, wrongKey)
-        assertTrue(res1 is PacketProtocolV2.DecodeResult.VersionMismatch)
-        assertEquals(1, (res1 as PacketProtocolV2.DecodeResult.VersionMismatch).remoteVersion)
+        val v2Raw = raw.copyOf().apply { this[2] = 2 }
+        val res2 = PacketProtocolV2.decode(v2Raw, wrongKey)
+        assertTrue(res2 is PacketProtocolV2.DecodeResult.VersionMismatch)
+        assertEquals(2, (res2 as PacketProtocolV2.DecodeResult.VersionMismatch).remoteVersion)
 
-        val v3Raw = raw.copyOf().apply { this[2] = 3 }
-        val res3 = PacketProtocolV2.decode(v3Raw, wrongKey)
-        assertTrue(res3 is PacketProtocolV2.DecodeResult.VersionMismatch)
-        assertEquals(3, (res3 as PacketProtocolV2.DecodeResult.VersionMismatch).remoteVersion)
+        val v4Raw = raw.copyOf().apply { this[2] = 4 }
+        val res4 = PacketProtocolV2.decode(v4Raw, wrongKey)
+        assertTrue(res4 is PacketProtocolV2.DecodeResult.VersionMismatch)
+        assertEquals(4, (res4 as PacketProtocolV2.DecodeResult.VersionMismatch).remoteVersion)
     }
 
     @Test
@@ -194,5 +194,35 @@ class PacketProtocolV2Test {
     fun `sanitizeCallsign removes pipe and control chars`() {
         assertEquals("RiderAB", PacketProtocolV2.sanitizeCallsign("  Rider|A\nB  "))
         assertEquals("Rider", PacketProtocolV2.sanitizeCallsign("|||   "))
+    }
+
+    @Test
+    fun `per-sender derived keys and service discovery tag are domain separated`() {
+        val k1 = PayloadCipher.deriveSenderKeyV2(key, "peerA")
+        val k2 = PayloadCipher.deriveSenderKeyV2(key, "peerB")
+        assertFalse(k1.contentEquals(k2))
+        assertFalse(k1.contentEquals(key))
+
+        val serviceTag = PayloadCipher.deriveServiceTagV2("pack-secret-alpha")
+        val keyPrefixHex = key.take(6).joinToString("") { "%02x".format(it) }
+        assertEquals(12, serviceTag.length)
+        assertFalse(serviceTag.equals(keyPrefixHex, ignoreCase = true))
+    }
+
+    @Test
+    fun `utf8 multi-byte callsign survives serialization without corrupted tail bytes`() {
+        val raw = PacketProtocolV2.encode(
+            type = PacketProtocolV2.TYPE_HELLO,
+            ttl = 1,
+            isPrivatePack = true,
+            sessionId = 7,
+            seq = 1L,
+            senderId = "utf8node",
+            key = key,
+            body = PacketProtocolV2.PacketBody.Hello(1, 0, "रोडर🛵रोडर🛵", "0.2.1")
+        )
+        val res = PacketProtocolV2.decode(raw, key) as PacketProtocolV2.DecodeResult.Success
+        val cs = (res.body as PacketProtocolV2.PacketBody.Hello).callsign
+        assertFalse(cs.contains('\uFFFD'))
     }
 }

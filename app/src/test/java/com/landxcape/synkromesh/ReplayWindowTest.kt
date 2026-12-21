@@ -76,4 +76,17 @@ class ReplayWindowTest {
         val loss = replayWindow.getPacketLossPercentage()
         assertTrue("Loss should be roughly 49%", loss in 48f..51f)
     }
+
+    @Test
+    fun `large sequence jump resets loss baseline instead of reporting phantom loss`() {
+        replayWindow.isPacketAcceptable(1L)
+        replayWindow.isPacketAcceptable(200L)
+        org.junit.Assert.assertEquals(0f, replayWindow.getPacketLossPercentage(), 0.001f)
+    }
+
+    @Test
+    fun `negative one sequence number does not break sentinel`() {
+        assertTrue(replayWindow.isPacketAcceptable(-1L))
+        assertFalse(replayWindow.isPacketAcceptable(-1L))
+    }
 }

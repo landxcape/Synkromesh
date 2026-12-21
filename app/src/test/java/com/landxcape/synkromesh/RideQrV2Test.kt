@@ -1,5 +1,6 @@
 package com.landxcape.synkromesh
 
+import com.landxcape.synkromesh.data.datasource.mesh.protocol.PacketProtocolV2
 import com.landxcape.synkromesh.util.RideQrData
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -8,13 +9,14 @@ import org.junit.Test
 class RideQrV2Test {
 
     @Test
-    fun `v2 QR round trip preserves packToken and clamps channel`() {
+    fun `v3 QR round trip preserves packToken and clamps channel`() {
+        val currentVersion = PacketProtocolV2.PROTOCOL_VERSION.toInt()
         val original = RideQrData(
             channel = 19,
             callsign = "Apex|Lead",
             packToken = "tok_987654321",
-            protocolVersion = 2,
-            appVersion = "0.2.0"
+            protocolVersion = currentVersion,
+            appVersion = "0.2.1"
         )
         val uri = original.toUriString()
         val res = RideQrData.parseUri(uri)
@@ -23,7 +25,7 @@ class RideQrV2Test {
         assertEquals(16, valid.channel)
         assertEquals("ApexLead", valid.callsign)
         assertEquals("tok_987654321", valid.packToken)
-        assertEquals(2, valid.protocolVersion)
+        assertEquals(currentVersion, valid.protocolVersion)
     }
 
     @Test
@@ -35,12 +37,12 @@ class RideQrV2Test {
     }
 
     @Test
-    fun `future v3 QR returns VersionMismatch with remote app version`() {
-        val futureUri = "synkromesh://join?v=3&ch=2&callsign=NewLead&app=0.9.0"
+    fun `future v99 QR returns VersionMismatch with remote app version`() {
+        val futureUri = "synkromesh://join?v=99&ch=2&callsign=NewLead&app=0.9.0"
         val res = RideQrData.parseUri(futureUri)
         assertTrue(res is RideQrData.QrParseResult.VersionMismatch)
         val mismatch = res as RideQrData.QrParseResult.VersionMismatch
-        assertEquals(3, mismatch.foundVersion)
+        assertEquals(99, mismatch.foundVersion)
         assertEquals("0.9.0", mismatch.remoteAppVersion)
     }
 }

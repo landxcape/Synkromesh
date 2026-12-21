@@ -8,7 +8,7 @@ import java.security.SecureRandom
 object PacketProtocolV2 {
 
     const val MAGIC: Short = 0x534D
-    const val PROTOCOL_VERSION: Byte = 2
+    const val PROTOCOL_VERSION: Byte = 3
     const val HEADER_SIZE = 26
     const val GCM_TAG_SIZE = 16
     const val SENDER_ID_SIZE = 8
@@ -121,7 +121,8 @@ object PacketProtocolV2 {
         aad[4] = 0
 
         val nonce = PayloadCipher.buildNonceV2(sessionId, type, seq)
-        val encryptedBody = PayloadCipher.encryptV2(key, nonce, aad, bodyBytes)
+        val senderKey = PayloadCipher.deriveSenderKeyV2(key, senderId)
+        val encryptedBody = PayloadCipher.encryptV2(senderKey, nonce, aad, bodyBytes)
 
         return ByteArray(HEADER_SIZE + encryptedBody.size).apply {
             System.arraycopy(header, 0, this, 0, HEADER_SIZE)
@@ -155,7 +156,8 @@ object PacketProtocolV2 {
 
         val ciphertext = raw.copyOfRange(HEADER_SIZE, raw.size)
         val nonce = PayloadCipher.buildNonceV2(sessionId, type, seq)
-        val plaintext = PayloadCipher.decryptV2(key, nonce, aad, ciphertext)
+        val senderKey = PayloadCipher.deriveSenderKeyV2(key, senderId)
+        val plaintext = PayloadCipher.decryptV2(senderKey, nonce, aad, ciphertext)
             ?: return DecodeResult.AuthFailed
 
         val body = deserializeBody(type, plaintext) ?: return DecodeResult.Malformed
@@ -183,6 +185,16 @@ object PacketProtocolV2 {
         }
     }
 
+    private fun truncateUtf8(input: String, maxBytes: Int): ByteArray {
+        val bytes = input.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= maxBytes) return bytes
+        var end = maxBytes
+        while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) {
+            end--
+        }
+        return bytes.copyOf(end)
+    }
+
     private fun serializeBody(body: PacketBody): ByteArray {
         return when (body) {
             is PacketBody.AudioBatch -> {
@@ -198,8 +210,8 @@ object PacketProtocolV2 {
                 }.array()
             }
             is PacketBody.HeartbeatTelemetry -> {
-                val csBytes = sanitizeCallsign(body.callsign).toByteArray(Charsets.UTF_8).take(24).toByteArray()
-                val verBytes = body.appVersion.toByteArray(Charsets.UTF_8).take(24).toByteArray()
+                val csBytes = truncateUtf8(sanitizeCallsign(body.callsign), 24)
+                val verBytes = truncateUtf8(body.appVersion, 24)
                 ByteBuffer.allocate(1 + 1 + csBytes.size + 1 + verBytes.size + 8 + 8 + 8 + 4 + 4 + 1).apply {
                     order(ByteOrder.BIG_ENDIAN)
                     put(body.channel.coerceIn(1, 16).toByte())
@@ -216,8 +228,8 @@ object PacketProtocolV2 {
                 }.array()
             }
             is PacketBody.Hello -> {
-                val csBytes = sanitizeCallsign(body.callsign).toByteArray(Charsets.UTF_8).take(24).toByteArray()
-                val verBytes = body.appVersion.toByteArray(Charsets.UTF_8).take(24).toByteArray()
+                val csBytes = truncateUtf8(sanitizeCallsign(body.callsign), 24)
+                val verBytes = truncateUtf8(body.appVersion, 24)
                 ByteBuffer.allocate(1 + 1 + 1 + csBytes.size + 1 + verBytes.size).apply {
                     order(ByteOrder.BIG_ENDIAN)
                     put(body.channel.coerceIn(1, 16).toByte())

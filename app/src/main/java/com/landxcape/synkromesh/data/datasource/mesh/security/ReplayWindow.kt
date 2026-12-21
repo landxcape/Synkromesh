@@ -10,13 +10,15 @@ class ReplayWindow(private val windowSize: Int = 64) {
         require(windowSize in 1..64) { "windowSize must be in 1..64" }
     }
 
-    private var firstSeq: Long = -1L
-    private var maxSeq: Long = -1L
+    private var initialized: Boolean = false
+    private var firstSeq: Long = 0L
+    private var maxSeq: Long = 0L
     private var windowBitmap: ULong = 0uL
 
     @Synchronized
     fun isPacketAcceptable(seq: Long): Boolean {
-        if (maxSeq == -1L) {
+        if (!initialized) {
+            initialized = true
             firstSeq = seq
             maxSeq = seq
             windowBitmap = 1uL
@@ -31,6 +33,7 @@ class ReplayWindow(private val windowSize: Int = 64) {
                     windowBitmap = (windowBitmap shl diff.toInt()) or 1uL
                 } else {
                     windowBitmap = 1uL
+                    firstSeq = seq
                 }
                 maxSeq = seq
                 true
@@ -57,12 +60,13 @@ class ReplayWindow(private val windowSize: Int = 64) {
     }
 
     @Synchronized
-    fun getMaxSeq(): Long = maxSeq
+    fun getMaxSeq(): Long = if (initialized) maxSeq else -1L
 
     @Synchronized
     fun reset() {
-        firstSeq = -1L
-        maxSeq = -1L
+        initialized = false
+        firstSeq = 0L
+        maxSeq = 0L
         windowBitmap = 0uL
     }
 
@@ -72,7 +76,7 @@ class ReplayWindow(private val windowSize: Int = 64) {
      */
     @Synchronized
     fun getPacketLossPercentage(): Float {
-        if (maxSeq == -1L || windowBitmap == 0uL) return 0f
+        if (!initialized || windowBitmap == 0uL) return 0f
         val receivedCount = java.lang.Long.bitCount(windowBitmap.toLong())
         val effectiveWindow = (maxSeq - firstSeq + 1L).coerceIn(1L, windowSize.toLong()).toInt()
         if (effectiveWindow <= 1) return 0f

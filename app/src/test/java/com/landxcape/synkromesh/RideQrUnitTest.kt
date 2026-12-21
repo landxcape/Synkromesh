@@ -27,7 +27,10 @@ class RideQrUnitTest {
         assertEquals(original.ssid, parsed.ssid)
         assertEquals(original.password, parsed.password)
         assertEquals(original.packToken, parsed.packToken)
-        assertEquals(2, parsed.protocolVersion)
+        assertEquals(
+            com.landxcape.synkromesh.data.datasource.mesh.protocol.PacketProtocolV2.PROTOCOL_VERSION.toInt(),
+            parsed.protocolVersion
+        )
     }
 
     @Test
