@@ -68,4 +68,34 @@ class AppUpdateManagerTest {
         val selected = AppUpdateManager.selectBestAsset(emptyList(), listOf("arm64-v8a"))
         assertNull(selected)
     }
+
+    @Test
+    fun assetSelection_doesNotMatchX86ToX8664OrWrongAbi() {
+        val onlyX8664 = listOf(
+            ReleaseAsset("synkromesh-v0.2.1-x86_64-app-release.apk", "https://github.com/a.apk")
+        )
+        assertNull(AppUpdateManager.selectBestAsset(onlyX8664, listOf("x86")))
+        assertNull(AppUpdateManager.selectBestAsset(onlyX8664, listOf("armeabi-v7a")))
+    }
+
+    @Test
+    fun urlAllowlist_blocksHttpAndUntrustedHosts() {
+        assertTrue(AppUpdateManager.isAllowedHttpsUrl("https://github.com/landxcape/Synkromesh/releases/latest"))
+        assertTrue(AppUpdateManager.isAllowedHttpsUrl("https://objects.githubusercontent.com/some/asset.apk"))
+        assertFalse(AppUpdateManager.isAllowedHttpsUrl("http://github.com/landxcape/Synkromesh/releases/latest"))
+        assertFalse(AppUpdateManager.isAllowedHttpsUrl("https://evil.example.com/update.apk"))
+        assertFalse(AppUpdateManager.isAllowedHttpsUrl("https://fakegithub.com/update.apk"))
+    }
+
+    @Test
+    fun parseSha256_extractsMatchingAssetChecksum() {
+        val hash = "a".repeat(64)
+        val sums = """
+            $hash  synkromesh-v0.2.1-b10-arm64-v8a-release.apk
+            ${"b".repeat(64)} *synkromesh-v0.2.1-b10-universal-release.apk
+        """.trimIndent()
+        assertEquals(hash, AppUpdateManager.parseSha256ForAsset(sums, "synkromesh-v0.2.1-b10-arm64-v8a-release.apk"))
+        assertEquals("b".repeat(64), AppUpdateManager.parseSha256ForAsset(sums, "synkromesh-v0.2.1-b10-universal-release.apk"))
+        assertNull(AppUpdateManager.parseSha256ForAsset(sums, "missing.apk"))
+    }
 }

@@ -15,6 +15,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -29,7 +30,8 @@ data class AppUpdateInfo(
     val releaseNotes: String,
     val downloadUrl: String,
     val isUpdateAvailable: Boolean,
-    val assetName: String
+    val assetName: String,
+    val checksumsUrl: String? = null
 )
 
 @Singleton
@@ -48,14 +50,15 @@ class AppUpdateManager @Inject constructor(
                 setRequestProperty("User-Agent", "Synkromesh-Android/${BuildConfig.VERSION_NAME}")
             }
 
-            val responseCode = connection.responseCode
-            if (responseCode !in 200..299) {
+            val responseBody = try {
+                val responseCode = connection.responseCode
+                if (responseCode !in 200..299) {
+                    throw IllegalStateException("GitHub API returned HTTP $responseCode")
+                }
+                connection.inputStream.bufferedReader().use { it.readText() }
+            } finally {
                 connection.disconnect()
-                throw IllegalStateException("GitHub API returned HTTP $responseCode")
             }
-
-            val responseBody = connection.inputStream.bufferedReader().use { it.readText() }
-            connection.disconnect()
 
             val json = JSONObject(responseBody)
             val tagName = json.optString("tag_name", "")
@@ -63,12 +66,15 @@ class AppUpdateManager @Inject constructor(
 
             val assetsArray = json.optJSONArray("assets")
             val assets = mutableListOf<ReleaseAsset>()
+            var checksumsUrl: String? = null
             if (assetsArray != null) {
                 for (i in 0 until assetsArray.length()) {
                     val assetObj = assetsArray.getJSONObject(i)
                     val name = assetObj.optString("name", "")
                     val downloadUrl = assetObj.optString("browser_download_url", "")
-                    if (name.endsWith(".apk", ignoreCase = true) && downloadUrl.isNotBlank()) {
+                    if (name.equals("SHA256SUMS.txt", ignoreCase = true) && isAllowedHttpsUrl(downloadUrl)) {
+                        checksumsUrl = downloadUrl
+                    } else if (name.endsWith(".apk", ignoreCase = true) && isAllowedHttpsUrl(downloadUrl)) {
                         assets.add(ReleaseAsset(name, downloadUrl))
                     }
                 }
@@ -76,8 +82,7 @@ class AppUpdateManager @Inject constructor(
 
             val supportedAbis = Build.SUPPORTED_ABIS.toList()
             val selectedAsset = selectBestAsset(assets, supportedAbis)
-                ?: assets.firstOrNull()
-                ?: throw IllegalStateException("No APK release asset found in latest release")
+                ?: throw IllegalStateException("No compatible APK release asset found in latest release")
 
             val currentVersion = BuildConfig.VERSION_NAME
             val updateAvailable = isUpdateAvailable(currentVersion, tagName)
@@ -88,88 +93,147 @@ class AppUpdateManager @Inject constructor(
                 releaseNotes = releaseNotes,
                 downloadUrl = selectedAsset.downloadUrl,
                 isUpdateAvailable = updateAvailable,
-                assetName = selectedAsset.name
+                assetName = selectedAsset.name,
+                checksumsUrl = checksumsUrl
             )
         }
     }
 
     suspend fun downloadUpdate(
         downloadUrl: String,
+        expectedAssetName: String? = null,
+        checksumsUrl: String? = null,
         onProgress: (Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
+            require(isAllowedHttpsUrl(downloadUrl)) {
+                "Blocked untrusted update URL"
+            }
+
             val updatesDir = File(context.cacheDir, "updates").apply {
                 if (!exists()) mkdirs()
             }
+            val partFile = File(updatesDir, "synkromesh-update.apk.part")
             val apkFile = File(updatesDir, "synkromesh-update.apk")
-            if (apkFile.exists()) {
-                apkFile.delete()
-            }
+            if (partFile.exists()) partFile.delete()
+            if (apkFile.exists()) apkFile.delete()
 
-            var currentUrl = downloadUrl
-            var connection: HttpURLConnection? = null
-            var redirectHops = 0
+            val finalConnection = openFollowingAllowedRedirects(downloadUrl, "application/octet-stream")
+            try {
+                val contentLength = finalConnection.contentLengthLong
+                var totalBytesRead = 0L
+                var lastReportedProgress = -1
 
-            while (redirectHops < 5) {
-                val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 15000
-                    readTimeout = 20000
-                    instanceFollowRedirects = false
-                    setRequestProperty("User-Agent", "Synkromesh-Android/${BuildConfig.VERSION_NAME}")
-                    setRequestProperty("Accept", "application/octet-stream")
-                }
-
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    val location = conn.getHeaderField("Location")
-                        ?: throw IllegalStateException("Redirected with HTTP $code but missing Location header")
-                    conn.disconnect()
-                    currentUrl = if (location.startsWith("http://") || location.startsWith("https://")) {
-                        location
-                    } else {
-                        URL(URL(currentUrl), location).toString()
-                    }
-                    redirectHops++
-                } else if (code in 200..299) {
-                    connection = conn
-                    break
-                } else {
-                    conn.disconnect()
-                    throw IllegalStateException("HTTP server returned error $code")
-                }
-            }
-
-            val finalConnection = connection
-                ?: throw IllegalStateException("Exceeded maximum redirect hops while downloading update")
-
-            val contentLength = finalConnection.contentLengthLong
-            var totalBytesRead = 0L
-
-            finalConnection.inputStream.use { input ->
-                FileOutputStream(apkFile).use { output ->
-                    val buffer = ByteArray(32768)
-                    var bytesRead: Int
-                    while (input.read(buffer).also { bytesRead = it } != -1) {
-                        output.write(buffer, 0, bytesRead)
-                        totalBytesRead += bytesRead
-                        if (contentLength > 0) {
-                            val progress = ((totalBytesRead * 100) / contentLength).toInt().coerceIn(0, 100)
-                            onProgress(progress)
+                finalConnection.inputStream.use { input ->
+                    FileOutputStream(partFile).use { output ->
+                        val buffer = ByteArray(32768)
+                        var bytesRead: Int
+                        while (input.read(buffer).also { bytesRead = it } != -1) {
+                            output.write(buffer, 0, bytesRead)
+                            totalBytesRead += bytesRead
+                            if (contentLength > 0) {
+                                val progress = ((totalBytesRead * 100) / contentLength).toInt().coerceIn(0, 100)
+                                if (progress == 100 || progress - lastReportedProgress >= 2) {
+                                    lastReportedProgress = progress
+                                    onProgress(progress)
+                                }
+                            }
                         }
+                        output.flush()
                     }
-                    output.flush()
+                }
+            } finally {
+                finalConnection.disconnect()
+            }
+
+            if (!partFile.exists() || partFile.length() < 100_000L) {
+                partFile.delete()
+                throw IllegalStateException("Downloaded APK is corrupted or incomplete (${partFile.length()} bytes)")
+            }
+
+            if (!checksumsUrl.isNullOrBlank() && !expectedAssetName.isNullOrBlank()) {
+                val expectedSha = fetchExpectedSha256(checksumsUrl, expectedAssetName)
+                    ?: run {
+                        partFile.delete()
+                        throw IllegalStateException("Release checksum missing for $expectedAssetName")
+                    }
+                val actualSha = computeSha256(partFile)
+                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                    partFile.delete()
+                    throw IllegalStateException("Downloaded APK failed SHA-256 integrity verification")
                 }
             }
-            finalConnection.disconnect()
 
-            if (!apkFile.exists() || apkFile.length() < 100_000L) {
-                throw IllegalStateException("Downloaded APK is corrupted or incomplete (${apkFile.length()} bytes)")
+            val archiveInfo = context.packageManager.getPackageArchiveInfo(partFile.absolutePath, 0)
+            if (archiveInfo == null || archiveInfo.packageName != context.packageName) {
+                partFile.delete()
+                throw IllegalStateException("Downloaded APK package mismatch or unreadable archive")
+            }
+
+            if (!partFile.renameTo(apkFile)) {
+                partFile.copyTo(apkFile, overwrite = true)
+                partFile.delete()
             }
 
             onProgress(100)
             apkFile
         }
+    }
+
+    private fun openFollowingAllowedRedirects(startUrl: String, accept: String): HttpURLConnection {
+        var currentUrl = startUrl
+        var redirectHops = 0
+        while (redirectHops < 5) {
+            if (!isAllowedHttpsUrl(currentUrl)) {
+                throw IllegalStateException("Blocked redirect to untrusted or non-HTTPS URL")
+            }
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15000
+                readTimeout = 20000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "Synkromesh-Android/${BuildConfig.VERSION_NAME}")
+                setRequestProperty("Accept", accept)
+            }
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) {
+                    throw IllegalStateException("Redirected with HTTP $code but missing Location header")
+                }
+                currentUrl = URL(URL(currentUrl), location).toString()
+                redirectHops++
+            } else if (code in 200..299) {
+                return conn
+            } else {
+                conn.disconnect()
+                throw IllegalStateException("HTTP server returned error $code")
+            }
+        }
+        throw IllegalStateException("Exceeded maximum redirect hops while downloading update")
+    }
+
+    private fun fetchExpectedSha256(checksumsUrl: String, assetName: String): String? {
+        val conn = openFollowingAllowedRedirects(checksumsUrl, "text/plain")
+        val body = try {
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+        return parseSha256ForAsset(body, assetName)
+    }
+
+    private fun computeSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(32768)
+            var read: Int
+            while (input.read(buf).also { read = it } != -1) {
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun launchInstaller(apkFile: File): Result<Unit> {
@@ -184,7 +248,9 @@ class AppUpdateManager @Inject constructor(
                         data = Uri.parse("package:${context.packageName}")
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    context.startActivity(settingsIntent)
+                    if (settingsIntent.resolveActivity(context.packageManager) != null) {
+                        context.startActivity(settingsIntent)
+                    }
                     throw IllegalStateException("Please enable 'Allow from this source' for Synkromesh and tap INSTALL UPDATE")
                 }
             }
@@ -198,12 +264,51 @@ class AppUpdateManager @Inject constructor(
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
 
+            if (installIntent.resolveActivity(context.packageManager) == null) {
+                throw IllegalStateException("No package installer activity found on this device")
+            }
             context.startActivity(installIntent)
             Unit
         }
     }
 
     companion object {
+        private val ALLOWED_HOSTS = setOf(
+            "api.github.com",
+            "github.com"
+        )
+
+        fun isAllowedHttpsUrl(rawUrl: String): Boolean {
+            return try {
+                val url = URL(rawUrl)
+                if (!url.protocol.equals("https", ignoreCase = true)) return false
+                val host = url.host.lowercase()
+                host in ALLOWED_HOSTS || host.endsWith(".githubusercontent.com")
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun parseSha256ForAsset(checksumsContent: String, assetName: String): String? {
+            return checksumsContent.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .firstNotNullOfOrNull { line ->
+                    val parts = line.split(Regex("\\s+"), limit = 2)
+                    if (parts.size == 2) {
+                        val hash = parts[0]
+                        val name = parts[1].removePrefix("*").trim()
+                        if (name == assetName && hash.length == 64 && hash.all { it.isLetterOrDigit() }) {
+                            hash.lowercase()
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                }
+        }
+
         fun isUpdateAvailable(currentVersion: String, latestTag: String): Boolean {
             val currentClean = currentVersion.removePrefix("v").trim()
             val latestClean = latestTag.removePrefix("v").trim()
@@ -226,11 +331,13 @@ class AppUpdateManager @Inject constructor(
 
         fun selectBestAsset(assets: List<ReleaseAsset>, supportedAbis: List<String>): ReleaseAsset? {
             for (abi in supportedAbis) {
-                val match = assets.firstOrNull { it.name.contains(abi, ignoreCase = true) }
+                val pattern = Regex("(^|-)${Regex.escape(abi)}(-|\\.apk$|$)", RegexOption.IGNORE_CASE)
+                val match = assets.firstOrNull { pattern.containsMatchIn(it.name) }
                 if (match != null) return match
             }
-            return assets.firstOrNull { it.name.contains("universal", ignoreCase = true) }
-                ?: assets.firstOrNull()
+            return assets.firstOrNull {
+                Regex("(^|-)universal(-|\\.apk$|$)", RegexOption.IGNORE_CASE).containsMatchIn(it.name)
+            }
         }
     }
 }

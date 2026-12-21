@@ -29,7 +29,6 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v4
         with:
-          submodules: recursive
           fetch-depth: 0
 
       - name: Set up OpenJDK 21
@@ -46,14 +45,17 @@ jobs:
       - name: Setup Gradle Cache
         uses: gradle/actions/setup-gradle@v3
 
-      - name: Decode Release Keystore
-        if: env.KEYSTORE_BASE64 != ''
+      - name: Decode Release Keystore (Fail Fast)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Missing required release signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
+            exit 1
+          fi
           echo "$KEYSTORE_BASE64" | base64 --decode > synkromesh-release.jks
           cat <<EOF > keystore.properties
           storePassword=$KEYSTORE_PASSWORD
@@ -62,26 +64,11 @@ jobs:
           storeFile=synkromesh-release.jks
           EOF
 
-      - name: Setup Fallback Release Keystore
-        run: |
-          if [ ! -f "keystore.properties" ] && [ ! -f "synkromesh-release.jks" ]; then
-            keytool -genkey -noprompt -keystore synkromesh-release.jks \
-              -alias synkromesh -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass synkromesh -keypass synkromesh \
-              -dname "CN=Synkromesh, OU=Mobile, O=Landxcape, L=Unknown, ST=Unknown, C=US"
-            cat <<EOF > keystore.properties
-          storePassword=synkromesh
-          keyPassword=synkromesh
-          keyAlias=synkromesh
-          storeFile=synkromesh-release.jks
-          EOF
-          fi
-
       - name: Grant Execute Permission for Gradlew
         run: chmod +x gradlew
 
-      - name: Run Unit Tests
-        run: ./gradlew testReleaseUnitTest --stacktrace
+      - name: Run Unit Tests & Release Lint
+        run: ./gradlew testDebugUnitTest testReleaseUnitTest lintRelease --stacktrace
 
       - name: Build Split Release APKs & Bundle
         run: ./gradlew assembleRelease bundleRelease --stacktrace
@@ -92,7 +79,9 @@ jobs:
           cp app/build/outputs/apk/release/synkromesh-*.apk release-artifacts/
           VERSION=$(grep 'versionName' app/build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
           TAG="${GITHUB_REF_NAME:-v$VERSION}"
-          cp app/build/outputs/bundle/release/*.aab release-artifacts/synkromesh-${TAG}-app-release.aab
+          cp app/build/outputs/bundle/release/*.aab "release-artifacts/synkromesh-${TAG}-app-release.aab"
+          cp app/build/outputs/mapping/release/mapping.txt "release-artifacts/synkromesh-${TAG}-mapping.txt"
+          gzip -9 "release-artifacts/synkromesh-${TAG}-mapping.txt"
           cd release-artifacts
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
